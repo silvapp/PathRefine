@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=PathRefine
+Comment=Refine CNC G-code toolpaths
+Exec=pathrefine %f
+Icon=pathrefine
+Categories=Graphics;Engineering;
+Terminal=false

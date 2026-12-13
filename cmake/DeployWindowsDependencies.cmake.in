@@ -1,0 +1,27 @@
+# Qt's deployment tool copies Qt and compiler runtimes. MSYS2 also links Qt to
+# shared third-party libraries; collect their transitive PE dependencies here.
+set(CMAKE_GET_RUNTIME_DEPENDENCIES_PLATFORM "windows+pe")
+set(CMAKE_GET_RUNTIME_DEPENDENCIES_TOOL "objdump")
+set(CMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND "@CMAKE_OBJDUMP@")
+if(POLICY CMP0207)
+    cmake_policy(SET CMP0207 NEW)
+endif()
+file(GLOB_RECURSE deployed_libraries "${CMAKE_INSTALL_PREFIX}/*.dll")
+file(GET_RUNTIME_DEPENDENCIES
+    EXECUTABLES "${CMAKE_INSTALL_PREFIX}/pathrefine.exe"
+    LIBRARIES ${deployed_libraries}
+    DIRECTORIES "${CMAKE_INSTALL_PREFIX}" "@PATHREFINE_QT_BIN@"
+    PRE_EXCLUDE_REGEXES "api-ms-.*" "ext-ms-.*"
+    POST_EXCLUDE_REGEXES ".*[/\\][Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\].*"
+    RESOLVED_DEPENDENCIES_VAR dependencies
+    UNRESOLVED_DEPENDENCIES_VAR missing
+)
+if(missing)
+    message(FATAL_ERROR "Missing application runtime dependencies: ${missing}")
+endif()
+foreach(dependency IN LISTS dependencies)
+    cmake_path(IS_PREFIX CMAKE_INSTALL_PREFIX "${dependency}" NORMALIZE already_deployed)
+    if(NOT already_deployed)
+        file(INSTALL "${dependency}" DESTINATION "${CMAKE_INSTALL_PREFIX}" TYPE FILE)
+    endif()
+endforeach()

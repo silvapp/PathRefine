@@ -1,0 +1,59 @@
+{
+    "name": "Masterwood Project 500",
+    "commands": [
+        "G172",
+        "G101",
+        "",
+        "",
+        "G90",
+        "G91",
+        "G21",
+        "G20"
+    ],
+    "fields": [
+        "X",
+        "Y",
+        "Z",
+        "F",
+        "S",
+        "T41/",
+        "N"
+    ],
+    "scale": [
+        1,
+        -1,
+        -1,
+        1,
+        1
+    ],
+    "order": "XYZF",
+    "separator": " ",
+    "decimal": ".",
+    "comment": ";",
+    "parentheses": true,
+    "modal": true,
+    "omit_axes": true,
+    "explicit_plus": false,
+    "incremental": false,
+    "inches": false,
+    "decimals": 4,
+    "number_step": 0,
+    "xor_checksum": false,
+    "header_prefixes": [
+        "|",
+        ":"
+    ],
+    "reset_lines": [
+        "G92 U0 V0 W0"
+    ],
+    "material_xyz": [
+        "|4",
+        "|6",
+        "|5"
+    ],
+    "recognition_markers": [
+        "|4 ",
+        "T41/",
+        "G92 U0 V0 W0"
+    ]
+}

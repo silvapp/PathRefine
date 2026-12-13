@@ -1,0 +1,50 @@
+{
+    "name": "Generic G-code",
+    "commands": [
+        "G0",
+        "G1",
+        "",
+        "",
+        "G90",
+        "G91",
+        "G21",
+        "G20"
+    ],
+    "fields": [
+        "X",
+        "Y",
+        "Z",
+        "F",
+        "S",
+        "T",
+        "N"
+    ],
+    "scale": [
+        1,
+        1,
+        1,
+        1,
+        1
+    ],
+    "order": "XYZF",
+    "separator": " ",
+    "decimal": ".",
+    "comment": ";",
+    "parentheses": true,
+    "modal": true,
+    "omit_axes": true,
+    "explicit_plus": false,
+    "incremental": false,
+    "inches": false,
+    "decimals": -1,
+    "number_step": 0,
+    "xor_checksum": false,
+    "header_prefixes": [],
+    "reset_lines": [],
+    "material_xyz": [
+        "",
+        "",
+        ""
+    ],
+    "recognition_markers": []
+}

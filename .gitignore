@@ -1,0 +1,82 @@
+# Build directories, validation reports and release packages
+build/
+dist/
+/cmake-build-*/
+/validation/
+/PathRefine-*-Windows-x64.zip
+/PathRefine-*-x86_64.AppImage
+/squashfs-root/
+
+# Local CMake settings and generated files from in-source builds
+/CMakeUserPresets.json
+/CMakeCache.txt
+/CMakeFiles/
+/cmake_install.cmake
+/install_manifest*.txt
+/compile_commands.json
+/CTestTestfile.cmake
+/DartConfiguration.tcl
+/Testing/
+/Makefile
+/build.ninja
+/.ninja_deps
+/.ninja_log
+/.cmake/api/
+/.qt/
+/.qt_plugins/
+/*_autogen/
+/bin/
+/pathrefine-version.txt
+/pathrefine.rc
+/DeployWindowsDependencies.cmake
+/*.exe.manifest
+
+# Native binaries and debug symbols
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.so
+*.so.*
+*.pdb
+*.ilk
+
+# Local settings when running the AppImage from the repository root
+/config.json
+/config.json.bak*
+/profiles/
+
+# Local application configuration and user programs
+PathRefine/config.json
+PathRefine/config.json.bak*
+PathRefine/profiles/
+PathRefine/gcodes/*
+!PathRefine/gcodes/.gitkeep
+
+# Local environment variables and credentials
+/.env
+/.env.local
+/.env.*.local
+/.aws/
+
+# Qt Creator, Visual Studio, CLion, VS Code and clangd
+/CMakeLists.txt.user*
+/.qtcreator/
+.vs/
+.idea/
+.vscode/
+/.cache/clangd/
+
+# Editor backups and OS metadata
+*~
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local Codex/agent metadata
+.agents/
+.codex/
