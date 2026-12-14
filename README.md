@@ -4,6 +4,8 @@ PathRefine is a desktop application for Windows and Linux that refines CNC
 toolpaths in G-code files. Preview the cutting path in 3D, smooth noisy moves,
 protect sharp corners and compare the result with the original before exporting a copy.
 
+![PathRefine start screen with no G-code file open and the Filters panel on the right](docs/images/pathrefine-start.png)
+
 > [!WARNING]
 > **Verify every exported G-code file before running it on a CNC machine.**
 > Incorrect moves can cause injury or damage the machine, tool or workpiece.
