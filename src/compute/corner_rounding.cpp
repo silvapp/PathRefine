@@ -2,10 +2,158 @@
 #include "polyline.hpp"
 #include "spline_sampling.hpp"
 
+#include <array>
+#include <limits>
+#include <numeric>
 #include <optional>
 
 namespace pathrefine {
 namespace {
+
+constexpr int half_samples = 10;
+constexpr int sample_count = 2 * half_samples + 1;
+constexpr double analysis_radius = 0.5; // mm on each side, independent of output sampling
+constexpr double minimum_gain = 0.02; // Fraction of the local analysis length on one side
+
+// Two quadratics with a shared point and tangent span 1, t, t², t|t|.
+// Adding |t| allows independent tangents while retaining the shared point.
+// The normalized sample sites are fixed, so orthogonalize the columns once.
+using Column = std::array<double, sample_count>;
+std::array<Column, 5> model_basis() {
+    std::array<Column, 5> basis;
+    for (int j = 0; j < sample_count; ++j) {
+        const double t = double(j - half_samples) / half_samples;
+        basis[0][j] = 1.0;
+        basis[1][j] = t;
+        basis[2][j] = t * t;
+        basis[3][j] = t * std::abs(t);
+        basis[4][j] = std::abs(t);
+    }
+    for (std::size_t k = 0; k < basis.size(); ++k) {
+        auto& column = basis[k];
+        for (std::size_t i = 0; i < k; ++i) {
+            const double projection = std::inner_product(column.begin(), column.end(), basis[i].begin(), 0.0);
+            for (int j = 0; j < sample_count; ++j) { column[j] -= projection * basis[i][j]; }
+        }
+        const double length = std::sqrt(std::inner_product(column.begin(), column.end(), column.begin(), 0.0));
+        for (auto& value : column) { value /= length; }
+    }
+    return basis;
+}
+
+double corner_gain(const Points& points, const std::vector<double>& arc, std::size_t index,
+                   double radius, double support) {
+    static const auto basis = model_basis();
+    std::array<Point, sample_count> residual;
+    for (int j = 0; j < sample_count; ++j) {
+        const double s = arc[index] + radius * (j - half_samples) / half_samples;
+        if (s <= 0) { residual[j] = points.front() - points[index]; continue; }
+        if (s >= arc.back()) { residual[j] = points.back() - points[index]; continue; }
+        const auto i = std::lower_bound(arc.begin(), arc.end(), s) - arc.begin();
+        const double t = (s - arc[i-1]) / (arc[i] - arc[i-1]);
+        residual[j] = (points[i-1] - points[index]) * (1 - t) + (points[i] - points[index]) * t;
+    }
+    // High-frequency jitter inflates the source arc length. Average it with
+    // the sampled length so this correction can at most double the score.
+    double sampled_length = 0;
+    for (int j = 1; j < sample_count; ++j) { sampled_length += norm(residual[j] - residual[j-1]); }
+    const double scale = .5 * (radius + sampled_length * .5);
+
+    // Measure transverse error. A change in spacing on a noisy straight
+    // can change the longitudinal speed without changing the direction.
+    const double left = norm(residual.front()), right = norm(residual.back());
+    if (left == 0 || right == 0) { return 0; }
+    const Point tangent = residual.back() / right - residual.front() / left;
+    const double length_sq = norm_sq(tangent);
+    if (length_sq > 0) {
+        for (auto& p : residual) { p = p - tangent * (dot(p, tangent) / length_sq); }
+    }
+
+    auto remove_component = [&](const Column& column) {
+        Point coefficient;
+        for (int j = 0; j < sample_count; ++j) { coefficient = coefficient + residual[j] * column[j]; }
+        for (int j = 0; j < sample_count; ++j) { residual[j] = residual[j] - coefficient * column[j]; }
+    };
+    auto rms = [&] {
+        double error = 0.0;
+        for (const auto& p : residual) { error += norm_sq(p); }
+        return std::sqrt(error / sample_count);
+    };
+    for (std::size_t k = 0; k + 1 < basis.size(); ++k) { remove_component(basis[k]); }
+    const double smooth_error = rms();
+    remove_component(basis.back());
+    // Reduce confidence in windows clipped near endpoints or protected turns.
+    return (smooth_error - rms()) / scale * (radius / support);
+}
+
+// A reversal cannot be blended and must also bound any nearby transition.
+// Retain the first index of each run of coincident source points.
+CornerIndices collect_turns(const Points& points, CornerIndices& fixed) {
+    CornerIndices turns;
+    std::size_t previous = 0, current = 0;
+    for (std::size_t i = 1; i < points.size(); ++i) {
+        if (same_point(points[current], points[i])) { continue; }
+        if (current != 0) {
+            const auto incoming = points[current] - points[previous];
+            const auto outgoing = points[i] - points[current];
+            const double projection = dot(incoming, outgoing);
+            if (projection <= 0 || !same_point(cross(incoming, outgoing), {})) {
+                turns.push_back(current);
+                if (projection < 0 && projection <= (-1 + 1e-12) * norm(incoming) * norm(outgoing)) {
+                    fixed.push_back(current);
+                }
+            }
+        }
+        previous = current;
+        current = i;
+    }
+
+    std::sort(fixed.begin(), fixed.end());
+    return turns;
+}
+
+CornerIndices rounding_candidates(const Points& points, const std::vector<double>& arc,
+                                  const CornerIndices& turns, const CornerIndices& fixed) {
+    CornerIndices peaks;
+    double peak_gain = 0.0, last_site = 0.0, last_radius = 0.0;
+    for (std::size_t j = 0; j < turns.size(); ++j) {
+        const auto i = turns[j];
+        const auto bound = std::lower_bound(fixed.begin(), fixed.end(), i);
+        const double low = bound == fixed.begin() ? 0 : arc[bound[-1]];
+        const double high = bound == fixed.end() ? arc.back() : arc[*bound];
+        double support = std::min(analysis_radius, (high - low) * .5);
+        // Resolve an isolated short step between long straight runs. Keep
+        // the full window when a straight meets many densely spaced turns.
+        const double left = arc[i] - (j ? std::max(low, arc[turns[j-1]]) : low);
+        const double right = (j+1 < turns.size() ? std::min(high, arc[turns[j+1]]) : high) - arc[i];
+        if (left >= support && (j+2 >= turns.size() || arc[turns[j+2]] - arc[i] >= support)) {
+            support = std::min(support, right);
+        } else if (right >= support && (j < 2 || arc[i] - arc[turns[j-2]] >= support)) {
+            support = std::min(support, left);
+        }
+        const double radius = std::min({support, arc[i] - low, high - arc[i]});
+        if (radius <= 0) {
+            peaks.push_back(i); // Preserve protected and skipped counts for fixed turns.
+            peak_gain = 0.0;
+            continue;
+        }
+        const double gain = corner_gain(points, arc, i, radius, support);
+        if (gain <= minimum_gain) { peak_gain = 0.0; continue; }
+        // A single sharp corner can give a whole run of high scores.
+        // Keep one peak when consecutive responses lie within two sample
+        // intervals of each other in both windows.
+        if (peak_gain > 0 && arc[i] - last_site <= 2 * std::min(radius, last_radius) / half_samples) {
+            if (gain > peak_gain) { peaks.back() = i; }
+            peak_gain = std::max(peak_gain, gain);
+        } else {
+            peaks.push_back(i);
+            peak_gain = gain;
+        }
+        last_site = arc[i];
+        last_radius = radius;
+    }
+    return peaks;
+}
 
 struct Transition {
     std::size_t first, past;
@@ -85,24 +233,6 @@ Points round_corners(Points points, const CornerRoundingOptions& options, Corner
     validate_points(points);
     if (options.maximum_deviation == 0 || points.size() < 3) { return points; }
 
-    // Consider every change of direction. Consecutive duplicates and
-    // straight runs contribute no turn. Keep original indices for anchors.
-    CornerIndices candidates;
-    std::size_t previous = 0, current = 0;
-    for (std::size_t i = 1; i < points.size(); ++i) {
-        if (same_point(points[current], points[i])) { continue; }
-        if (current != 0) {
-            const auto incoming = points[current] - points[previous];
-            const auto outgoing = points[i] - points[current];
-            if (dot(incoming, outgoing) <= 0 || !same_point(cross(incoming, outgoing), {})) {
-                candidates.push_back(current);
-            }
-        }
-        previous = current;
-        current = i;
-    }
-    if (candidates.empty()) { return points; }
-
     std::vector<double> arc(points.size());
     for (std::size_t i = 1; i < points.size(); ++i) {
         arc[i] = arc[i-1] + norm(points[i] - points[i-1]);
@@ -115,8 +245,10 @@ Points round_corners(Points points, const CornerRoundingOptions& options, Corner
         for (const auto& range : *splines) {
             for (auto i = std::size_t(range.begin); i <= std::ceil(range.end); ++i) { fixed.push_back(i); }
         }
-        std::sort(fixed.begin(), fixed.end());
     }
+    const auto turns = collect_turns(points, fixed);
+    const auto candidates = rounding_candidates(points, arc, turns, fixed);
+    if (candidates.empty()) { return points; }
 
     Points output;
     CornerIndices mapped;
@@ -145,15 +277,6 @@ Points round_corners(Points points, const CornerRoundingOptions& options, Corner
         if (bound != fixed.end()) { high = std::min(high, arc[*bound]); }
         // Leave a short portion of the source between adjacent transitions.
         double upper = .45 * std::min(center - low, high - center);
-        if (upper > 0) {
-            const auto before = std::lower_bound(arc.begin(), arc.end(), center) - arc.begin() - 1;
-            const auto after = std::upper_bound(arc.begin(), arc.end(), center) - arc.begin();
-            const auto incoming = points[i] - points[before], outgoing = points[after] - points[i];
-            if (dot(incoming, outgoing) <= (-1 + 1e-12) * norm(incoming) * norm(outgoing)) {
-                ++counts.skipped;
-                continue;
-            }
-        }
         double lower = 0;
         std::optional<Transition> best;
         const double minimum = 32 * std::numeric_limits<double>::epsilon() * arc.back();

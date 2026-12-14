@@ -143,8 +143,9 @@ each geometry filter can round or cut turns within its own tolerance.
 
 ### Corner rounding
 
-**Corner rounding** is disabled by default. When enabled, it considers every change of direction before
-Cubic B-spline fitting, including shallow turns.
+**Corner rounding** is disabled by default. It rounds distinct bends before
+Cubic B-spline fitting. It leaves noise along the rest of the path in place.
+Use **Cubic B-spline fitting** to smooth those stretches.
 
 - **Maximum deviation** limits the change from the original path. It defaults
   to **0.01 mm** and zero bypasses rounding.
@@ -155,10 +156,20 @@ Cubic B-spline fitting, including shallow turns.
   and adds points as needed. For fewer points, try **0.01 mm** with the
   default Maximum deviation.
 
-Only **Corner detection** protects corners. For example, set its minimum
-angle to **100°** to allow rounding at right angles while preserving turns
-of 100° or more on the detection outline. Turn detection off to allow rounding
-at every eligible turn. Dense or noisy paths can gain many points.
+**Corner detection** protects the turns it marks. To see rounding in isolation,
+open `Toolpath_Testing/noisy_3d_bowed_square.prg` and enable only **Corner
+rounding**. With the default tolerances, three bends are rounded. The fourth
+is the fixed start of the closed path. Enabling **Corner detection** at its
+default settings protects the other three as well.
+
+At each turn the filter samples 21 positions evenly spaced along the 3D path,
+up to 0.5 mm on each side. It fits two quadratic pieces meeting at a common
+point and measures how much the transverse error drops when each side can
+have its own tangent. Measuring across the path helps distinguish bends from
+changes in point spacing. A drop in RMS error greater than 2% of the local
+analysis scale qualifies a candidate. The filter keeps the strongest response
+in each cluster. Shallow bends and bends obscured by heavy noise can go
+unrounded.
 
 Each transition can span several edges. A cubic B-spline matches the incoming
 and outgoing straight edges with continuous curvature and zero curvature at
@@ -172,7 +183,8 @@ G-code precision also affect the exported path.
 After **Apply filters**, **Inspect** shows the processing time and counts of
 rounded, protected and skipped candidates. Segment endpoints, closed-loop
 start points and existing analytic spline stretches stay fixed. Reversals
-and turns without a verified transition are skipped.
+and candidates without a verified transition count as skipped. Small
+fluctuations rejected during candidate selection do not count as skipped.
 
 ### Cubic B-spline fitting
 

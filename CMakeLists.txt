@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PathRefine VERSION 0.252 LANGUAGES CXX)
+project(PathRefine VERSION 0.253 LANGUAGES CXX)
 
 if(NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "PathRefine supports Windows and Linux.")
@@ -128,6 +128,10 @@ target_link_libraries(pathrefine-validate PRIVATE pathrefine_core)
 include(CTest)
 if(BUILD_TESTING)
     find_package(Qt6 REQUIRED COMPONENTS Test)
+    qt_add_executable(corner_rounding_test tests/corner_rounding_test.cpp)
+    target_link_libraries(corner_rounding_test PRIVATE pathrefine_core Qt6::Test)
+    add_test(NAME corner_rounding_test COMMAND corner_rounding_test)
+
     qt_add_executable(config_test tests/config_test.cpp)
     target_link_libraries(config_test PRIVATE pathrefine_core Qt6::Test)
     add_test(NAME config_test COMMAND config_test)

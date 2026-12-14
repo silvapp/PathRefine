@@ -163,7 +163,8 @@ FilterEditor::FilterEditor(FilterStage stage,QWidget* parent) : QWidget(parent),
     } else if (stage_.is_rounding()) {
         const auto& o=std::get<CornerRoundingOptions>(stage_.options);
         field("maximum_deviation","Maximum deviation",o.maximum_deviation,"mm",
-            "Limit rounding against the full input path. Zero bypasses rounding.");
+            "Round distinct bends that Corner detection leaves unprotected. "
+            "Limit deviation from the full input path. Zero bypasses rounding.");
         field("chord_tolerance","Chord tolerance",o.chord_tolerance,"mm",
             "Smaller values add points. Larger values allow fewer points. Zero uses automatic sampling.");
     } else if (stage_.is_noise()) {
