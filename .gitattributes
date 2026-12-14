@@ -1,2 +1,7 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Highlight CNC programs as G-code and omit samples from GitHub language statistics.
+*.nc linguist-language=G-code
+*.prg linguist-language=G-code
+Toolpath_Testing/** -linguist-detectable
