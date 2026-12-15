@@ -25,6 +25,7 @@ public:
     void set_scene(Scene scene);
     void set_deviation(std::shared_ptr<const DeviationMesh> mesh);
     void set_comb_scale(double value) { comb_scale_=float(value); update(); }
+    float comb_scale() const { return comb_scale_; }
     void set_deviation_scale(double value) { deviation_scale_=float(value); update(); }
     void set_visibility(Visibility value);
     std::vector<std::vector<QPointF>> project_path(const Toolpath& path) const;
@@ -62,7 +63,7 @@ private:
     void draw_deviation(const QMatrix4x4& matrix,float line_width);
     bool visible(SceneLayer layer) const;
     Scene scene_;
-    float deviation_scale_=1,comb_scale_=100;
+    float deviation_scale_=1,comb_scale_=-100;
     QOpenGLBuffer buffer_{QOpenGLBuffer::VertexBuffer};
     QOpenGLBuffer grid_{QOpenGLBuffer::VertexBuffer};
     QOpenGLBuffer deviation_buffer_{QOpenGLBuffer::VertexBuffer};

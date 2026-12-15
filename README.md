@@ -201,11 +201,26 @@ the curve meets the error limits or the input becomes too sparse for further
 refinement. These knots keep the first and second derivatives continuous.
 Every fit uses all input vertices and must meet the same RMS and maximum
 deviation limits. The fitter also tries a third-derivative penalty on the
-outline-guided and arc-length fits. Among the accepted
-candidates it selects the lowest integral of the squared third derivative with
-respect to normalized source arc length. This penalizes rapid changes in bending
-on short knot spans. Only the selected curve is sampled. If a single curve
-cannot meet the limits, local retries isolate failing regions
+outline-guided and arc-length fits. On open spans it scores accepted candidates
+by integrating the squared third derivative with respect to normalized source arc length.
+
+On closed loops without protected corners, the fitter compares evenly spaced
+knots along the input arc length, including across the seam. It tries finer
+spacing even after a fit meets the position limits, subject to the control
+budget and available input points. The score also accounts for changes in
+curvature and in the plane of bending.
+
+When adjacent edge lengths differ by more than a factor of two, the loop fitter
+also tries a grid with local knot spacing if the control budget allows it. A pair
+of simple knots brackets each change in spacing, so a tight fillet can meet a
+broad arc or a long straight without introducing a corner. For stretches of one
+or two edges, the fit also measures each edge at its one-third and two-thirds
+points. When comparing these grids, the fitter integrates the magnitudes of
+the third derivative and curvature change rates instead of their squares.
+This favors a single short transition over repeated oscillations.
+
+Only the selected curve is sampled. If a single curve cannot meet the limits,
+local retries isolate failing regions
 and bisect oversized stretches as needed. Endpoints and detector-protected corners stay exact.
 At an internal retry split, the fitter estimates a shared unit tangent and a
 3D curvature vector from the incoming and outgoing edges. Both fits use the
@@ -260,7 +275,9 @@ their deviation allowances add up.
 ## Curvature comb
 
 In **Inspect**, click **Calculate comb** to inspect the displayed cutting path in 3D.
-Teeth point toward the center of curvature and their tips form an envelope.
+**Outward** (default) points the teeth away from the local center of curvature.
+Choose **Inward** to point them toward it. Switching direction flips the teeth
+and their envelope immediately without recalculating the comb.
 Analytic spline results use cubic derivatives. For polylines, including
 resampled paths, the comb estimates curvature from three points. When the
 points are too close for a reliable direction, it tries wider spacing within

@@ -294,9 +294,6 @@ void Controller::connect_actions() {
         connect(editor,&FilterEditor::edited,this,&Controller::filters_edited);
     }
     connect(win_.panel_->calculate_comb,&QPushButton::clicked,this,[this] { calculate_comb(true); });
-    connect(win_.panel_->comb_scale,&QDoubleSpinBox::valueChanged,this,[this] {
-        win_.view_->set_comb_scale(win_.panel_->comb_scale->value());
-    });
     connect(win_.panel_->comb_spacing,&QDoubleSpinBox::valueChanged,this,[this] {
         if (win_.comb_ || comb_job_) { calculate_comb(!win_.comb_.has_value()); }
     });
@@ -345,6 +342,14 @@ void Controller::connect_actions() {
 }
 
 void Controller::connect_view() {
+    const auto update_comb_scale=[panel=win_.panel_,view=win_.view_] {
+        const double scale=panel->comb_scale->value();
+        view->set_comb_scale(panel->comb_outward->isChecked() ? -scale : scale);
+    };
+    connect(win_.panel_->comb_scale,&QDoubleSpinBox::valueChanged,win_.view_,update_comb_scale);
+    connect(win_.panel_->comb_outward,&QPushButton::toggled,win_.view_,update_comb_scale);
+    update_comb_scale();
+
     vsync_pending_=vsync_pending_ || !vsync_enabled_;
     // Let each completed swap pace the next frame independently of the FPS readout.
     connect(win_.view_,&GlView::frameSwapped,this,[this] {

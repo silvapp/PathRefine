@@ -31,7 +31,7 @@ public:
     QPushButton *minimum_color, *maximum_color, *sprite_color, *material_color;
     QCheckBox *show_material, *show_origin, *show_toolpath, *show_rapids, *show_points;
     QCheckBox *show_spline_spans, *show_detected_corners, *show_comb, *show_deviation;
-    QPushButton* calculate_comb;
+    QPushButton *comb_outward, *calculate_comb;
     QDoubleSpinBox *comb_scale, *comb_spacing, *deviation_red_at;
     QWidget* deviation_row;
     QLabel* deviation_pending;

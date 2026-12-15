@@ -254,6 +254,15 @@ QWidget* Inspector::inspect_page(const UiConfig& ui) {
     layout->addWidget(divider());
     layout->addWidget(show_comb=toggle("showCurvatureComb","Curvature comb"));
     show_comb->setEnabled(false);
+    auto* direction=new QButtonGroup(page);
+    auto* inward=action_button("combInward","Inward",{},"Point toward the local center of curvature.");
+    comb_outward=action_button("combOutward","Outward",{},"Point away from the local center of curvature.");
+    for (auto* button : {inward,comb_outward}) {
+        button->setCheckable(true);
+        direction->addButton(button);
+    }
+    comb_outward->setChecked(true);
+    row(layout,label("Direction"),inward)->addWidget(comb_outward);
     comb_scale=new Measurement("combScale",100,3,QStringLiteral("mm\u00b2"),.001,1e6);
     comb_spacing=new Measurement("combSpacing",1,3,"mm",.001,1e6);
     comb_spacing->setSingleStep(.1);

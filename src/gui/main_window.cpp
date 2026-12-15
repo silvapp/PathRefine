@@ -224,7 +224,6 @@ void MainWindow::rebuild_view(int samples) {
     const Camera camera=view_ ? view_->camera : Camera{};
     delete view_;
     view_=new GlView(samples);
-    view_->set_comb_scale(panel_->comb_scale->value());
     view_->set_deviation_scale(config_.ui.deviation_red_at);
     view_->camera=camera;
     preview_->addWidget(view_,0,0,3,3);
