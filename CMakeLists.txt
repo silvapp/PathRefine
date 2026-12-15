@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PathRefine VERSION 0.257 LANGUAGES CXX)
+project(PathRefine VERSION 0.259 LANGUAGES CXX)
 
 if(NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "PathRefine supports Windows and Linux.")
@@ -133,7 +133,7 @@ if(BUILD_TESTING)
     add_test(NAME corner_rounding_test COMMAND corner_rounding_test)
 
     qt_add_executable(noise_smoothing_test tests/noise_smoothing_test.cpp)
-    target_link_libraries(noise_smoothing_test PRIVATE pathrefine_compute Qt6::Test)
+    target_link_libraries(noise_smoothing_test PRIVATE pathrefine_core Qt6::Test)
     add_test(NAME noise_smoothing_test COMMAND noise_smoothing_test)
 
     qt_add_executable(config_test tests/config_test.cpp)

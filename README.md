@@ -219,6 +219,14 @@ points. When comparing these grids, the fitter integrates the magnitudes of
 the third derivative and curvature change rates instead of their squares.
 This favors a single short transition over repeated oscillations.
 
+If these grids cannot fit a closed loop, the fitter tries one knot per outline
+bend before using the denser direction-guided fit. It adds a pair of nearby
+knots only where a short chord across the input misses the bend by more than
+the noise allowance. This lets a tight turn coexist with smooth sides. The
+turns stay free to move within tolerance. With **Corner detection** off, the
+curvature comb can still show tall teeth where the curve has to follow a
+sharp turn within that tolerance.
+
 Only the selected curve is sampled. If a single curve cannot meet the limits,
 local retries isolate failing regions
 and bisect oversized stretches as needed. Endpoints and detector-protected corners stay exact.
@@ -288,7 +296,8 @@ protected corner is measured separately, with a break in the envelope.
 **Scale** multiplies curvature in 1/mm by a
 fixed factor in square millimetres. At the default scale of 100 a 20 mm radius
 produces a 5 mm tooth. **Spacing** controls the distance between teeth along
-the path. Use **Curvature comb** to hide or restore the measurement.
+the path. Keep **Curvature comb** checked to recalculate it automatically
+after each successful filter run. Uncheck it to hide the comb and stop automatic updates.
 
 ## G-code Configurator
 

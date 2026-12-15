@@ -1,3 +1,4 @@
+#include "gui/controller.hpp"
 #include "gui/main_window.hpp"
 
 #include <QLabel>
@@ -7,6 +8,41 @@ class MainWindowTest : public QObject {
     Q_OBJECT
 
 private slots:
+    void checked_comb_refreshes_after_filtering() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        pathrefine::MainWindow window(directory.filePath("config.json"));
+        auto* show=window.findChild<QCheckBox*>("showCurvatureComb");
+        auto* calculate=window.findChild<QPushButton*>("calculateCurvatureComb");
+        QVERIFY(show && calculate);
+        QSignalSpy finished(&window,&pathrefine::MainWindow::operation_finished);
+        window.controller()->import_file(QFINDTESTDATA("../Toolpath_Testing/noisy_3d_bowed_square.prg"));
+        QTRY_COMPARE(finished.size(),1);
+        QVERIFY(finished.last().first().toBool());
+        calculate->click();
+        QTRY_VERIFY(show->isChecked());
+        QSignalSpy toggled(show,&QCheckBox::toggled);
+        std::size_t path_vertices=0;
+        connect(&window,&pathrefine::MainWindow::operation_finished,this,[&] {
+            path_vertices=window.view()->vertex_count();
+        });
+        for (int run=0; run<2; ++run) {
+            window.controller()->filter();
+            QTRY_COMPARE(finished.size(),run+2);
+            QVERIFY(finished.last().first().toBool());
+            QTRY_VERIFY(window.view()->vertex_count()>path_vertices);
+            QVERIFY(show->isChecked() && show->isEnabled());
+            QCOMPARE(toggled.size(),0);
+        }
+        QVERIFY(window.document().cached);
+        show->click();
+        window.controller()->filter();
+        QTRY_COMPARE(finished.size(),4);
+        QVERIFY(finished.last().first().toBool());
+        QVERIFY(!show->isChecked() && !show->isEnabled());
+        QCOMPARE(calculate->text(),QString("Calculate comb"));
+    }
+
     void curvature_comb_direction() {
         QTemporaryDir directory;
         QVERIFY(directory.isValid());

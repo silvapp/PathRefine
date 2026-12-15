@@ -1,4 +1,6 @@
 #include "compute/filters.hpp"
+#include "core/curvature_comb.hpp"
+#include "core/document.hpp"
 
 #include <QtTest>
 
@@ -53,6 +55,68 @@ class NoiseSmoothingTest : public QObject {
     Q_OBJECT
 
 private slots:
+    void bowed_square_without_corner_detection() {
+        const auto doc = Document::import_file(QFINDTESTDATA("../Toolpath_Testing/noisy_3d_bowed_square.prg"));
+        QCOMPARE(doc.source.segments.size(), 1u);
+        const auto original = precise_points(doc.source.segments.front().points);
+        // Locate the four turns for measurement only. None are passed to the fit.
+        const auto turns = detect_corners(original, {.025, 20});
+        QCOMPARE(turns.size(), 4u);
+        constexpr double tolerance = .025;
+        // Put the exact seam at a turn, just past it, and on a broad arc.
+        for (auto start : {std::size_t{0}, std::size_t{1}, original.size() / 8}) {
+            auto source = doc.source;
+            auto& points = source.segments.front().points;
+            std::rotate(points.begin(), points.begin() + start, points.end() - 1);
+            points.back() = points.front();
+            const auto result = filter_path(source, {{false, CornerDetectionOptions{}}, {true, NoiseOptions{tolerance}}});
+            QVERIFY(!result.detected_corners && result.corner_indices.empty());
+            const auto& segment = result.path.segments.front();
+            QVERIFY(!segment.curves.empty() && segment.curves.front().geometry);
+            const auto& geometry = segment.curves.front().geometry;
+            for (const auto& range : segment.curves) { QVERIFY(range.geometry == geometry); }
+            const auto input = precise_points(points);
+            QVERIFY(same_point(segment.points.front().precise(), input.front()));
+            QVERIFY(same_point(segment.points.back().precise(), input.front()));
+            const auto& curve = geometry->curve;
+            const auto v = curve.derivative(), a = v.derivative();
+            QVERIFY(norm(v.evaluate(1) - v.evaluate(0)) < 1e-7);
+            QVERIFY(norm(a.evaluate(1) - a.evaluate(0)) < 1e-4);
+
+            std::vector<double> arc{0};
+            for (std::size_t i = 1; i < input.size(); ++i) {
+                arc.push_back(arc.back() + norm(input[i] - input[i-1]));
+            }
+            int hint = 0;
+            for (std::size_t i = 1; i < input.size(); ++i) {
+                for (double f : {0., .5, 1.}) {
+                    const double t = (arc[i-1] + f * (arc[i] - arc[i-1])) / arc.back();
+                    const auto p = geometry->origin + curve.evaluate(t, hint);
+                    QVERIFY(norm(p - (input[i-1] + (input[i] - input[i-1]) * f)) <= tolerance);
+                }
+            }
+
+            // Tight turns require high curvature. Measure ripples separately
+            // on the four sides, leaving 1 mm around each turn.
+            const auto comb = calculate_curvature_comb(result.path.segments, .05);
+            QCOMPARE(comb.size(), 1u);
+            double variation = 0., previous = -1.;
+            for (const auto& tooth : comb.front()) {
+                if (std::any_of(turns.begin(), turns.end(), [&](auto i) {
+                        return norm(tooth.position - original[i]) <= 1.;
+                    })) {
+                    previous = -1.;
+                    continue;
+                }
+                const double k = norm(tooth.curvature);
+                QVERIFY(k < .04);
+                if (previous >= 0.) { variation += std::abs(k - previous); }
+                previous = k;
+            }
+            QVERIFY(variation < .35);
+        }
+    }
+
     void fillets_between_long_edges_and_broad_arcs() {
         const auto input = mixed_radius_loop();
         std::vector<double> arc{0};
@@ -137,5 +201,5 @@ private slots:
     }
 };
 
-QTEST_APPLESS_MAIN(NoiseSmoothingTest)
+QTEST_GUILESS_MAIN(NoiseSmoothingTest)
 #include "noise_smoothing_test.moc"

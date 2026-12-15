@@ -101,9 +101,23 @@ std::vector<double> mixed_spacing_knots(const std::vector<double>& u, std::size_
     return knots;
 }
 
+std::size_t edge_at(const std::vector<double>& u, double t) {
+    const std::size_t next = std::upper_bound(u.begin(), u.end(), t) - u.begin();
+    return std::min(next - 1, u.size() - 2);
+}
+
+Point on_edge(const Points& points, const std::vector<double>& u, std::size_t edge, double t) {
+    const double fraction = (t - u[edge]) / (u[edge+1] - u[edge]);
+    return points[edge] + (points[edge+1] - points[edge]) * fraction;
+}
+
+enum class OutlineGrid { open, periodic, sparse_periodic };
+constexpr double coarse_outline_scale = 8.0;
+
 std::vector<double> outline_knots(const Points& points, const std::vector<double>& u,
-        const CornerIndices& outline, double relative_allowance, bool periodic) {
+        const CornerIndices& outline, double tolerance, double length, OutlineGrid grid) {
     std::vector<double> interior;
+    const double relative_allowance = tolerance / length;
     auto add_bend = [&](std::size_t left, std::size_t vertex, std::size_t right) {
         const double center = u[vertex];
         if (vertex != 0) { interior.push_back(center); }
@@ -112,15 +126,27 @@ std::vector<double> outline_knots(const Points& points, const std::vector<double
         // A chord across a turn at arc distance d cuts inside by d*sin(angle/2).
         // Separate knots on each approach let the fit round the turn locally.
         const double left_end = vertex == 0 ? 1.0 : center;
-        const double width = std::min({(left_end - u[left]) / 3.0, (u[right] - center) / 3.0,
-                                       1.5 * relative_allowance / std::sin(0.5 * angle)});
+        const double available = std::min(left_end - u[left], u[right] - center) / 3.0;
+        const bool sparse = grid == OutlineGrid::sparse_periodic;
+        if (sparse) {
+            // An outline turn can represent a long, smooth arc. Test a
+            // short chord on the input before bracketing the turn. Keep the
+            // same probe radius as the outline is refined on noisy sides.
+            const double radius = std::min(available, coarse_outline_scale * relative_allowance);
+            const auto at = [&](double t) { return on_edge(points, u, edge_at(u, t), t); };
+            const auto a = at(left_end - radius), b = at(center + radius);
+            if (point_to_segment_distance_sq(points[vertex], a, b, 0.) <= tolerance * tolerance) { return; }
+        }
+        // Give the unguided fit a wider transition to reduce peak curvature.
+        // The continuous deviation check still bounds the whole curve.
+        const double width = std::min(available, (sparse ? 2.0 : 1.5) * relative_allowance / std::sin(0.5 * angle));
         interior.push_back(left_end - width);
         interior.push_back(center + width);
     };
     for (std::size_t i = 1; i + 1 < outline.size(); ++i) {
         add_bend(outline[i-1], outline[i], outline[i+1]);
     }
-    if (periodic && outline.size() > 2) {
+    if (grid != OutlineGrid::open && outline.size() > 2) {
         add_bend(outline[outline.size()-2], 0, outline[1]);
     }
     std::sort(interior.begin(), interior.end());
@@ -135,25 +161,17 @@ std::vector<double> outline_knots(const Points& points, const std::vector<double
 
 Point guide_point(const Points& points, const std::vector<double>& u, double site,
                   double radius, double max_shift) {
-    auto edge_at = [&](double t) {
-        const std::size_t next = std::upper_bound(u.begin(), u.end(), t) - u.begin();
-        return std::min(next - 1, u.size() - 2);
-    };
-    auto on_edge = [&](std::size_t edge, double t) {
-        const double fraction = (t - u[edge]) / (u[edge+1] - u[edge]);
-        return points[edge] + (points[edge+1] - points[edge]) * fraction;
-    };
-    const Point center = on_edge(edge_at(site), site);
+    const Point center = on_edge(points, u, edge_at(u, site), site);
     const double start = site - radius, end = site + radius;
     if (end <= start) { return center; }
     // Integrate the original polyline in arc length. Averaging offsets in the
     // window avoids subtracting nearly equal full-path integrals at short knots.
     double t = start;
-    std::size_t edge = edge_at(t);
-    Point offset = on_edge(edge, t) - center, mean_offset;
+    std::size_t edge = edge_at(u, t);
+    Point offset = on_edge(points, u, edge, t) - center, mean_offset;
     while (t < end && edge + 1 < u.size()) {
         const double next = std::min(end, u[edge+1]);
-        const Point next_offset = on_edge(edge, next) - center;
+        const Point next_offset = on_edge(points, u, edge, next) - center;
         mean_offset = mean_offset + (offset + next_offset) * (0.5 * ((next - t) / (end - start)));
         t = next;
         offset = next_offset;
@@ -622,7 +640,7 @@ std::optional<SpanResult> try_smooth_span(
     }
     const double length = u.back();
     constexpr std::size_t outline_limit = 2 * (max_fit_controls - 1) / 3;
-    auto coarse_outline = rdp_indices(local, 8.0 * tolerance, outline_limit);
+    auto coarse_outline = rdp_indices(local, coarse_outline_scale * tolerance, outline_limit);
     const bool long_span = size > max_fit_controls && coarse_outline.empty();
     // Retry pieces already have fixed join conditions. Keep their local solves bounded.
     if (long_span && (joins.start || joins.end)) { return std::nullopt; }
@@ -745,20 +763,34 @@ std::optional<SpanResult> try_smooth_span(
             }
         }
 
-        std::optional<FittedSpan> guided;
+        std::optional<FittedSpan> outline_fit;
         CornerIndices previous_outline;
-        for (double scale : {8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125}) {
-            auto outline = scale == 8.0 ? std::move(coarse_outline) : rdp_indices(local, scale * tolerance, outline_limit);
+        for (double scale = coarse_outline_scale; scale >= 0.125; scale *= 0.5) {
+            auto outline = scale == coarse_outline_scale ? std::move(coarse_outline)
+                                                         : rdp_indices(local, scale * tolerance, outline_limit);
             if (outline.empty()) { break; }
             if (outline == previous_outline) { continue; }
-            auto knots = outline_knots(local, u, outline, tolerance / length, periodic);
+            if (periodic && !fit) {
+                // A tight bend can defeat every uniform grid. Try a single
+                // knot per broad bend before adding local direction guides.
+                auto sparse = outline_knots(local, u, outline, tolerance, length, OutlineGrid::sparse_periodic);
+                if (sparse.size() - 4 >= min_controls && sparse.size() - 4 <= control_limit) {
+                    // A short transition can fall between input samples.
+                    // Keep the penalty over half or a quarter of a span.
+                    outline_fit = candidate(sparse, 0.0, nullptr, 1.0 / 64.0);
+                    if (!outline_fit) { outline_fit = candidate(std::move(sparse), 0.0, nullptr, 1.0 / 4096.0); }
+                    if (outline_fit) { break; }
+                }
+            }
+            auto knots = outline_knots(local, u, outline, tolerance, length,
+                                       periodic ? OutlineGrid::periodic : OutlineGrid::open);
             previous_outline = std::move(outline);
             if (knots.size() - 4 < min_controls) { continue; }
-            guided = fair_candidate(knots, tolerance);
-            if (guided) { break; }
+            outline_fit = fair_candidate(knots, tolerance);
+            if (outline_fit) { break; }
         }
-        if (!guided) { guided = fair_candidate(fitting_knots(u, count, periodic), tolerance); }
-        if (guided && (!fit || guided->score < fit->score)) { fit = std::move(guided); }
+        if (!outline_fit) { outline_fit = fair_candidate(fitting_knots(u, count, periodic), tolerance); }
+        if (outline_fit && (!fit || outline_fit->score < fit->score)) { fit = std::move(outline_fit); }
     }
     if (!fit) { return std::nullopt; }
     SpanResult plan;

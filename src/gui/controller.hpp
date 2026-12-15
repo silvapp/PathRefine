@@ -11,10 +11,12 @@
 namespace pathrefine {
 class MainWindow;
 
+enum class DocumentChange { Load, Filter };
+
 struct JobResult {
     std::optional<Document> document;
     QString message,error;
-    bool fit=false;
+    DocumentChange change=DocumentChange::Load;
     std::shared_ptr<const SourceProgram> configure;
     std::optional<ProgramExport> review;
     QString filename;
@@ -51,7 +53,7 @@ private:
     void update_deviation(bool invalidate=false);
     void start_job(const QString& message,std::function<JobResult()> job);
     void configure_gcode(std::shared_ptr<const SourceProgram> program,const QString& filename,const QString& reason);
-    void commit_document(Document document,bool fit);
+    void commit_document(Document document,DocumentChange change);
     MainWindow& win_;
     QTimer fps_timer_;
     QElapsedTimer fps_interval_;

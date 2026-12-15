@@ -41,7 +41,7 @@ Controller::Controller(MainWindow& window) : QObject(&window),win_(window) {
             });
             return;
         }
-        if (result.document) { commit_document(std::move(*result.document),result.fit); }
+        if (result.document) { commit_document(std::move(*result.document),result.change); }
         win_.set_busy(false);
         win_.set_status(result.message.isEmpty() ? win_.summary_ : result.message);
         emit win_.operation_finished(true);
@@ -295,7 +295,7 @@ void Controller::connect_actions() {
     }
     connect(win_.panel_->calculate_comb,&QPushButton::clicked,this,[this] { calculate_comb(true); });
     connect(win_.panel_->comb_spacing,&QDoubleSpinBox::valueChanged,this,[this] {
-        if (win_.comb_ || comb_job_) { calculate_comb(!win_.comb_.has_value()); }
+        if (win_.comb_ || comb_job_) { calculate_comb(!win_.panel_->show_comb->isEnabled()); }
     });
     connect(win_.panel_->selection_length,&QDoubleSpinBox::valueChanged,this,[this](double value) {
         win_.config_.ui.double_click_selection_length=value;
@@ -419,10 +419,15 @@ void Controller::start_job(const QString& message,std::function<JobResult()> job
     }));
 }
 
-void Controller::commit_document(Document document,bool fit) {
+void Controller::commit_document(Document document,DocumentChange change) {
     win_.document_=std::move(document);
     reset_selection();
-    clear_comb();
+    if (change==DocumentChange::Filter && win_.panel_->show_comb->isChecked()) {
+        win_.comb_.reset();
+        calculate_comb(false);
+    } else {
+        clear_comb();
+    }
     update_deviation(true);
     win_.filename_->setText(QFileInfo(win_.document_.source_filename).fileName());
     win_.filename_->setToolTip(win_.document_.source_filename);
@@ -433,8 +438,8 @@ void Controller::commit_document(Document document,bool fit) {
     win_.processor_->setToolTip(label+"\nOpen G-code Configurator");
     win_.panel_->show_toolpath->setChecked(true);
     win_.update_summary();
-    win_.refresh_scene(fit);
-    if (fit) { win_.view_->setFocus(); }
+    win_.refresh_scene(change==DocumentChange::Load);
+    if (change==DocumentChange::Load) { win_.view_->setFocus(); }
 }
 
 void Controller::configure_gcode(std::shared_ptr<const SourceProgram> program,const QString& filename,const QString& reason) {
@@ -463,7 +468,7 @@ void Controller::configure_gcode(std::shared_ptr<const SourceProgram> program,co
         }
         if (updated) {
             if (!importing && win_.document_.update_rules(*updated)) { updated=std::move(win_.document_); }
-            commit_document(std::move(*updated),true);
+            commit_document(std::move(*updated),DocumentChange::Load);
             win_.set_busy(false);
             win_.set_status(win_.summary_);
         } else {
@@ -493,7 +498,6 @@ void Controller::import_file(const QString& filename) {
         } else {
             result.document=Document::from_program(filename,std::move(parsed));
             if (!catalog.warnings.isEmpty()) { result.message="Skipped profile files: "+catalog.warnings.join(" · "); }
-            result.fit=true;
         }
         return result;
     });
@@ -507,7 +511,7 @@ void Controller::filter() {
             document.filter(stages,[this](const QString& progress) {
                 QMetaObject::invokeMethod(this,[this,progress] { win_.set_status(progress); },Qt::QueuedConnection);
             });
-            JobResult result; result.document=std::move(document); return result;
+            JobResult result; result.document=std::move(document); result.change=DocumentChange::Filter; return result;
         });
     } catch (const std::exception& error) { win_.set_error(QString::fromUtf8(error.what())); emit win_.operation_finished(false); }
 }
