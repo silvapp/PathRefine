@@ -26,6 +26,14 @@ double curvature(Point velocity, Point acceleration) {
     return norm(cross(velocity, acceleration)) / std::pow(norm(velocity), 3);
 }
 
+std::vector<double> arc_lengths(const Points& input) {
+    std::vector<double> arc{0};
+    for (std::size_t i = 1; i < input.size(); ++i) {
+        arc.push_back(arc.back() + norm(input[i] - input[i-1]));
+    }
+    return arc;
+}
+
 // Two tangent fillets, one long straight edge and a broad reverse arc.
 // A half turn about the midpoint closes the path with the same four pieces.
 Points mixed_radius_loop() {
@@ -55,7 +63,19 @@ class NoiseSmoothingTest : public QObject {
     Q_OBJECT
 
 private slots:
+    void bowed_square_without_corner_detection_data() {
+        QTest::addColumn<double>("deviation");
+        QTest::addColumn<double>("chord");
+        QTest::newRow("original") << 0. << .001;
+        QTest::newRow("rounded") << .1 << .001;
+        QTest::newRow("automatic sampling") << .1 << 0.;
+        QTest::newRow("wider blends") << .2 << .001;
+    }
+
     void bowed_square_without_corner_detection() {
+        QFETCH(double, deviation);
+        QFETCH(double, chord);
+        const CornerRoundingOptions rounding{deviation, chord};
         const auto doc = Document::import_file(QFINDTESTDATA("../Toolpath_Testing/noisy_3d_bowed_square.prg"));
         QCOMPARE(doc.source.segments.size(), 1u);
         const auto original = precise_points(doc.source.segments.front().points);
@@ -63,36 +83,45 @@ private slots:
         const auto turns = detect_corners(original, {.025, 20});
         QCOMPARE(turns.size(), 4u);
         constexpr double tolerance = .025;
-        // Put the exact seam at a turn, just past it, and on a broad arc.
-        for (auto start : {std::size_t{0}, std::size_t{1}, original.size() / 8}) {
+        // Start at a turn, just past it, on a broad arc and at a noisy point
+        // on the opposite arc where the seam constraint affects the fit.
+        for (auto start : {std::size_t{0}, std::size_t{1}, original.size() / 8, std::size_t{1914}}) {
             auto source = doc.source;
             auto& points = source.segments.front().points;
             std::rotate(points.begin(), points.begin() + start, points.end() - 1);
             points.back() = points.front();
-            const auto result = filter_path(source, {{false, CornerDetectionOptions{}}, {true, NoiseOptions{tolerance}}});
+            const auto result = filter_path(source, {{false, CornerDetectionOptions{}}, {deviation > 0, rounding},
+                                                     {true, NoiseOptions{tolerance}}});
             QVERIFY(!result.detected_corners && result.corner_indices.empty());
+            if (deviation > 0) {
+                QVERIFY(result.rounding && result.rounding->rounded >= 3);
+            }
             const auto& segment = result.path.segments.front();
             QVERIFY(!segment.curves.empty() && segment.curves.front().geometry);
             const auto& geometry = segment.curves.front().geometry;
             for (const auto& range : segment.curves) { QVERIFY(range.geometry == geometry); }
-            const auto input = precise_points(points);
+            // The fit is bounded against the full-precision input of its own stage.
+            const auto input = round_corners(precise_points(points), rounding);
             QVERIFY(same_point(segment.points.front().precise(), input.front()));
             QVERIFY(same_point(segment.points.back().precise(), input.front()));
+            QVERIFY(same_point(geometry->origin, input.front()));
             const auto& curve = geometry->curve;
             const auto v = curve.derivative(), a = v.derivative();
             QVERIFY(norm(v.evaluate(1) - v.evaluate(0)) < 1e-7);
             QVERIFY(norm(a.evaluate(1) - a.evaluate(0)) < 1e-4);
 
-            std::vector<double> arc{0};
-            for (std::size_t i = 1; i < input.size(); ++i) {
-                arc.push_back(arc.back() + norm(input[i] - input[i-1]));
-            }
-            int hint = 0;
+            const auto arc = arc_lengths(input);
+            int hint = 0, vi = 0, ai = 0;
             for (std::size_t i = 1; i < input.size(); ++i) {
                 for (double f : {0., .5, 1.}) {
                     const double t = (arc[i-1] + f * (arc[i] - arc[i-1])) / arc.back();
                     const auto p = geometry->origin + curve.evaluate(t, hint);
                     QVERIFY(norm(p - (input[i-1] + (input[i] - input[i-1]) * f)) <= tolerance);
+                    // A rounded bend must not collapse back into a sharp spike.
+                    // The fixed seam can prevent rounding its nearest turn.
+                    if (deviation > 0 && norm(p - input.front()) > 1.) {
+                        QVERIFY(curvature(v.evaluate(t, vi), a.evaluate(t, ai)) < 2. / deviation);
+                    }
                 }
             }
 
@@ -117,12 +146,222 @@ private slots:
         }
     }
 
+    void rounded_loop_with_tight_noise_allowance() {
+        const auto doc = Document::import_file(QFINDTESTDATA("../Toolpath_Testing/noisy_3d_bowed_square.prg"));
+        const auto source = precise_points(doc.source.segments.front().points);
+        const auto input = round_corners(source, {.1, .001});
+        SplineRanges ranges;
+        const auto output = smooth_polyline(input, {.02}, nullptr, &ranges);
+        QVERIFY(!ranges.empty() && ranges.front().geometry);
+        const auto& fit = *ranges.front().geometry;
+        QVERIFY(same_point(fit.origin, input.front()));
+        QVERIFY(same_point(output.front(), output.back()));
+        // Check the weighted RMS as well as peak error on the rounded path.
+        const auto arc = arc_lengths(input);
+        double integral = 0., previous = 0.;
+        int hint = 0;
+        for (std::size_t i = 1; i < input.size(); ++i) {
+            const auto p = fit.origin + fit.curve.evaluate(arc[i] / arc.back(), hint);
+            const double error = distance_sq(p, input[i]);
+            QVERIFY(error <= .02 * .02);
+            integral += .5 * (error + previous) * (arc[i] - arc[i-1]);
+            previous = error;
+        }
+        QVERIFY(std::sqrt(integral / arc.back()) <= .005);
+        const auto turns = detect_corners(source, {.025, 20});
+        const auto v = fit.curve.derivative(), a = v.derivative();
+        for (double t : fit.curve.knots) {
+            const auto p = fit.origin + fit.curve.evaluate(t);
+            if (std::none_of(turns.begin(), turns.end(), [&](auto i) { return norm(p - source[i]) <= 1.; })) {
+                QVERIFY(curvature(v.evaluate(t), a.evaluate(t)) < .04);
+            }
+        }
+    }
+
+    void noisy_loop_remains_smooth_data() {
+        QTest::addColumn<double>("allowance");
+        QTest::addColumn<double>("rounding");
+        QTest::addColumn<int>("start");
+        for (int microns = 15; microns <= 19; ++microns) {
+            QTest::addRow("rounded-%d", microns) << microns * .001 << .1 << 0;
+        }
+        QTest::newRow("seam before bend") << .015 << .1 << 757;
+        QTest::newRow("wide rounding") << .015 << .5 << 0;
+        QTest::newRow("without rounding") << .015 << 0. << 0;
+    }
+
+    void noisy_loop_remains_smooth() {
+        QFETCH(double, allowance);
+        QFETCH(double, rounding);
+        QFETCH(int, start);
+        const auto doc = Document::import_file(QFINDTESTDATA("../Toolpath_Testing/noisy_3d_bowed_square.prg"));
+        auto source = precise_points(doc.source.segments.front().points);
+        std::rotate(source.begin(), source.begin() + start, source.end() - 1);
+        source.back() = source.front();
+        const auto turns = detect_corners(source, {.025, 20});
+        QCOMPARE(turns.size(), 4u);
+        const double turn_radius = std::max(1., 4 * rounding);
+        const auto input = round_corners(source, {rounding, .001});
+        const auto arc = arc_lengths(input);
+        SplineRanges ranges;
+        const auto output = smooth_polyline(input, {allowance}, nullptr, &ranges);
+        QVERIFY(same_point(output.front(), source.front()) && same_point(output.back(), source.front()));
+        QVERIFY(!ranges.empty() && ranges.front().geometry);
+        const auto& fit = *ranges.front().geometry;
+        QVERIFY(same_point(fit.origin, input.front()));
+        for (const auto& range : ranges) { QVERIFY(range.geometry.get() == &fit); }
+        const auto v = fit.curve.derivative(), a = v.derivative();
+        QVERIFY(norm(v.evaluate(1) - v.evaluate(0)) < 1e-7);
+        QVERIFY(norm(a.evaluate(1) - a.evaluate(0)) < 1e-4);
+
+        // Independently integrate the squared error with four-point Gauss-Legendre.
+        // Check the ends of each interval too, including every original vertex.
+        auto breaks = fit.curve.knots;
+        for (double s : arc) { breaks.push_back(s / arc.back()); }
+        std::sort(breaks.begin(), breaks.end());
+        constexpr double sites[]{0., .0694318442029737, .3300094782075719, .6699905217924281, .9305681557970262, 1.};
+        constexpr double weights[]{0., .1739274225687269, .3260725774312731, .3260725774312731, .1739274225687269, 0.};
+        std::size_t edge = 0;
+        double integral = 0., previous = -1., variation = 0.;
+        int pi = 0, vi = 0, ai = 0;
+        for (std::size_t i = 1; i < breaks.size(); ++i) {
+            const double lo = breaks[i-1], hi = breaks[i];
+            if (hi == lo) { continue; }
+            while (arc[edge+1] / arc.back() <= lo) { ++edge; }
+            for (std::size_t j = 0; j < std::size(sites); ++j) {
+                const double t = lo + sites[j] * (hi - lo);
+                const auto p = fit.origin + fit.curve.evaluate(t, pi);
+                const double fraction = (t * arc.back() - arc[edge]) / (arc[edge+1] - arc[edge]);
+                const auto q = input[edge] + (input[edge+1] - input[edge]) * fraction;
+                const double error = distance_sq(p, q);
+                QVERIFY(error <= allowance * allowance);
+                integral += (hi - lo) * error * weights[j];
+                if (std::any_of(turns.begin(), turns.end(), [&](auto turn) {
+                        return norm(p - source[turn]) <= turn_radius;
+                    })) {
+                    previous = -1.;
+                    continue;
+                }
+                const double k = curvature(v.evaluate(t, vi), a.evaluate(t, ai));
+                QVERIFY(k < .055);
+                if (previous >= 0.) { variation += std::abs(k - previous); }
+                previous = k;
+            }
+        }
+        // The estimated noise on the rounded fixture is just under 0.004012 mm.
+        if (rounding > 0.) { QVERIFY(std::sqrt(integral) <= std::max(.004012, allowance / 4)); }
+        QVERIFY(variation < 1.3);
+    }
+
+    void wide_blends_have_one_curvature_peak() {
+        // Four smooth 3D sides with the same sampling density as a clean CAM loop.
+        Points source;
+        for (int side = 0; side < 4; ++side) {
+            for (int i = 0; i < 202; ++i) {
+                const double t = i / 202., bow = 4 * t * (1 - t);
+                Point p{50 + 10 * bow, 100 * t - 50, 30 * bow};
+                for (int j = 0; j < side; ++j) { p = {-p.y, p.x, p.z}; }
+                source.push_back(p);
+            }
+        }
+        source.push_back(source.front());
+        const auto input = round_corners(source, {1., .001});
+        const auto arc = arc_lengths(input);
+        for (double allowance : {.015, .019, .05}) {
+            SplineRanges ranges;
+            smooth_polyline(input, {allowance}, nullptr, &ranges);
+            QVERIFY(!ranges.empty() && ranges.front().geometry);
+            const auto& fit = *ranges.front().geometry;
+            QVERIFY(same_point(fit.origin, input.front()));
+            const auto v = fit.curve.derivative(), a = v.derivative();
+            // The fourth turn is the exact seam. Check both shoulders of
+            // each of the three fillets, including between the spline knots.
+            for (int turn : {202, 404, 606}) {
+                double peak = 0., variation = 0., previous = -1.;
+                for (std::size_t i = 1; i < input.size(); ++i) {
+                    if (norm(input[i] - source[turn]) > 5.) { continue; }
+                    for (int j = 0; j <= 16; ++j) {
+                        const double t = (arc[i-1] + (arc[i] - arc[i-1]) * (j / 16.)) / arc.back();
+                        const auto p = fit.origin + fit.curve.evaluate(t);
+                        QVERIFY(norm(p - (input[i-1] + (input[i] - input[i-1]) * (j / 16.))) <= allowance);
+                        const double k = curvature(v.evaluate(t), a.evaluate(t));
+                        peak = std::max(peak, k);
+                        if (previous >= 0.) { variation += std::abs(k - previous); }
+                        previous = k;
+                    }
+                }
+                QVERIFY(peak > .7 && peak < 1.2);
+                QVERIFY(variation <= 2 * peak + .02);
+            }
+        }
+    }
+
+    void rounded_semicircle_data() {
+        QTest::addColumn<double>("deviation");
+        QTest::addColumn<double>("allowance");
+        QTest::newRow("wide blends") << 10. << .1;
+        QTest::newRow("tight allowance") << 10. << .015;
+        QTest::newRow("short residual edges") << 6. << .025;
+        QTest::newRow("narrow blends") << 1. << .025;
+        QTest::newRow("blend below noise allowance") << .01 << .025;
+        QTest::newRow("sharp turns") << 0. << .1;
+    }
+
+    void rounded_semicircle() {
+        QFETCH(double, deviation);
+        QFETCH(double, allowance);
+        const auto doc = Document::import_file(QFINDTESTDATA("../Toolpath_Testing/semicircle_r50_with_straights.nc"));
+        const CornerRoundingOptions rounding{deviation, .001};
+        const auto result = filter_path(doc.source, {{deviation > 0., rounding}, {true, NoiseOptions{allowance}}});
+        if (deviation > 0.) { QVERIFY(result.rounding && result.rounding->rounded == 2); }
+        const auto input = round_corners(precise_points(doc.source.segments.front().points), rounding);
+        const auto& segment = result.path.segments.front();
+        QVERIFY(same_point(segment.points.front().precise(), input.front()));
+        QVERIFY(same_point(segment.points.back().precise(), input.back()));
+        QVERIFY(!segment.curves.empty() && segment.curves.front().geometry);
+        const auto& geometry = segment.curves.front().geometry;
+        for (const auto& range : segment.curves) { QVERIFY(range.geometry == geometry); }
+
+        const auto arc = arc_lengths(input);
+        const auto& curve = geometry->curve;
+        const auto v = curve.derivative(), a = v.derivative();
+        double left = 0., right = 0., previous = 0., variation = 0.;
+        // Include knot sites even when the blend is much shorter than a
+        // source edge. Check both the fit and the signed curvature inside.
+        auto breaks = curve.knots;
+        for (double s : arc) { breaks.push_back(s / arc.back()); }
+        std::sort(breaks.begin(), breaks.end());
+        int pi = 0, vi = 0, ai = 0;
+        std::size_t edge = 0;
+        for (std::size_t i = 1; i < breaks.size(); ++i) {
+            const double lo = breaks[i-1], hi = breaks[i];
+            if (hi == lo) { continue; }
+            while (arc[edge+1] / arc.back() <= lo) { ++edge; }
+            for (int j = 0; j <= 8; ++j) {
+                const double t = lo + (hi - lo) * (j / 8.);
+                const double f = (t * arc.back() - arc[edge]) / (arc[edge+1] - arc[edge]);
+                const Point p = geometry->origin + curve.evaluate(t, pi);
+                const Point source = input[edge] + (input[edge+1] - input[edge]) * f;
+                QVERIFY(norm(p - source) <= allowance);
+                const Point velocity = v.evaluate(t, vi);
+                const double k = cross(velocity, a.evaluate(t, ai)).z / std::pow(norm(velocity), 3);
+                if (std::abs(source.x) <= 42.) { QVERIFY(std::abs(k + 1. / 50) < .0003); }
+                if (std::abs(source.x) >= 75.) { QVERIFY(std::abs(k) < .0001); }
+                auto& peak = p.x < 0. ? left : right;
+                peak = std::max(peak, k);
+                variation += std::abs(k - previous);
+                previous = k;
+            }
+        }
+        // From a straight to one peak per blend and the reverse R50 arc,
+        // then back to a straight. Additional extrema increase this sum.
+        QVERIFY(left > .08 && right > .08);
+        QVERIFY(variation < 2 * (left + right + 1. / 50) + .015);
+    }
+
     void fillets_between_long_edges_and_broad_arcs() {
         const auto input = mixed_radius_loop();
-        std::vector<double> arc{0};
-        for (std::size_t i = 1; i < input.size(); ++i) {
-            arc.push_back(arc.back() + norm(input[i] - input[i-1]));
-        }
+        const auto arc = arc_lengths(input);
         for (double tolerance : {.01, .025}) {
             SplineRanges ranges;
             const auto result = smooth_polyline(input, {tolerance}, nullptr, &ranges);

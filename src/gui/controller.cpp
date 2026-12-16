@@ -422,7 +422,7 @@ void Controller::start_job(const QString& message,std::function<JobResult()> job
 void Controller::commit_document(Document document,DocumentChange change) {
     win_.document_=std::move(document);
     reset_selection();
-    if (change==DocumentChange::Filter && win_.panel_->show_comb->isChecked()) {
+    if (win_.panel_->show_comb->isChecked()) {
         win_.comb_.reset();
         calculate_comb(false);
     } else {

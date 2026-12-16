@@ -201,8 +201,9 @@ the curve meets the error limits or the input becomes too sparse for further
 refinement. These knots keep the first and second derivatives continuous.
 Every fit uses all input vertices and must meet the same RMS and maximum
 deviation limits. The fitter also tries a third-derivative penalty on the
-outline-guided and arc-length fits. On open spans it scores accepted candidates
-by integrating the squared third derivative with respect to normalized source arc length.
+outline-guided and arc-length fits. On open spans with regular sampling it
+scores accepted candidates by integrating the squared third derivative with
+respect to normalized source arc length.
 
 On closed loops without protected corners, the fitter compares evenly spaced
 knots along the input arc length, including across the seam. It tries finer
@@ -210,22 +211,48 @@ spacing even after a fit meets the position limits, subject to the control
 budget and available input points. The score also accounts for changes in
 curvature and in the plane of bending.
 
-When adjacent edge lengths differ by more than a factor of two, the loop fitter
-also tries a grid with local knot spacing if the control budget allows it. A pair
-of simple knots brackets each change in spacing, so a tight fillet can meet a
-broad arc or a long straight without introducing a corner. For stretches of one
-or two edges, the fit also measures each edge at its one-third and two-thirds
-points. When comparing these grids, the fitter integrates the magnitudes of
-the third derivative and curvature change rates instead of their squares.
-This favors a single short transition over repeated oscillations.
+For paths with uneven sampling, the fitter also tries a grid with local knot
+spacing if the control budget allows it. On open spans it places a simple knot
+where one edge is more than 1.5 times as long as its neighbor. On closed loops
+it brackets length ratios above 2 with a pair of simple knots. These knots let
+a densely sampled blend meet a broad arc or a long straight without introducing
+a corner. Within each run of similar spacing the fitter distributes knots by
+arc length. For runs of one or two edges, the fit also measures each edge at
+its one-third and two-thirds points. On open spans the fitter also tries these
+extra samples with the outline knots before using the direction guide.
+When comparing candidates for these paths,
+the fitter integrates the magnitudes of the third derivative and curvature
+change rates. This favors a single short transition over repeated oscillations.
 
-If these grids cannot fit a closed loop, the fitter tries one knot per outline
-bend before using the denser direction-guided fit. It adds a pair of nearby
-knots only where a short chord across the input misses the bend by more than
-the noise allowance. This lets a tight turn coexist with smooth sides. The
-turns stay free to move within tolerance. With **Corner detection** off, the
-curvature comb can still show tall teeth where the curve has to follow a
-sharp turn within that tolerance.
+If these grids cannot fit a closed loop, the fitter tries a sparse outline
+before using the denser direction-guided fit. It compares a short chord across
+each bend with the offset expected at a sharp turn. For an isolated rounded
+bend, it centers the knots on the local tip and can add a second pair to follow
+the blend without adding knots along the rest of the path. When several
+outline vertices describe one bend, the fitter can place knots farther apart
+on the longer approach. The smoothing distance used for the third-derivative
+penalty is based on the smaller of the local and mean knot spans. On spans
+shorter than half the mean, the fitter limits smoothing to half a local span.
+This keeps a long arc from distorting the curvature of an adjoining fillet.
+The exact start of the loop can also receive extra knots to keep noise near
+the seam local. If fitting the sides requires more knots, the fitter can
+subdivide the coarse intervals in proportion to arc length while keeping
+the knots around the bends. Unused subdivisions can refine densely sampled
+fillets.
+
+For difficult loops, the fitter tries a finer grid before splitting the path.
+The initial fits estimate mean squared error from the vertices using the
+trapezoidal rule. This can overestimate the error when the input crosses
+the fit between vertices. The finer trial uses five-point Gauss–Lobatto
+quadrature on each input edge, split at spline knots, to integrate the
+squared error exactly. It can give more weight to individual high errors
+when solving for the curve. The acceptance check uses the original quadrature
+weights and the same RMS limit. The continuous deviation check still bounds
+the entire curve against the full input polyline at **Noise allowance**.
+
+The turns stay free to move within tolerance.
+With **Corner detection** off, the curvature comb can still show tall teeth
+where the curve has to follow a sharp turn within that tolerance.
 
 Only the selected curve is sampled. If a single curve cannot meet the limits,
 local retries isolate failing regions
@@ -297,7 +324,8 @@ protected corner is measured separately, with a break in the envelope.
 fixed factor in square millimetres. At the default scale of 100 a 20 mm radius
 produces a 5 mm tooth. **Spacing** controls the distance between teeth along
 the path. Keep **Curvature comb** checked to recalculate it automatically
-after each successful filter run. Uncheck it to hide the comb and stop automatic updates.
+after opening a file or applying filters successfully. Uncheck it to hide the
+comb and stop automatic updates.
 
 ## G-code Configurator
 

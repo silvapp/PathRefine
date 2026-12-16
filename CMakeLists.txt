@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PathRefine VERSION 0.259 LANGUAGES CXX)
+project(PathRefine VERSION 0.263 LANGUAGES CXX)
 
 if(NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "PathRefine supports Windows and Linux.")

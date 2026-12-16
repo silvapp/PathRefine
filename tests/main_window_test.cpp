@@ -8,7 +8,7 @@ class MainWindowTest : public QObject {
     Q_OBJECT
 
 private slots:
-    void checked_comb_refreshes_after_filtering() {
+    void checked_comb_refreshes_after_filtering_and_loading() {
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
         pathrefine::MainWindow window(directory.filePath("config.json"));
@@ -35,9 +35,18 @@ private slots:
             QCOMPARE(toggled.size(),0);
         }
         QVERIFY(window.document().cached);
+        const auto previous_vertices=window.view()->vertex_count();
+        window.controller()->import_file(QFINDTESTDATA("../Toolpath_Testing/planar_wave_g2_continuity.nc"));
+        QTRY_COMPARE(finished.size(),4);
+        QVERIFY(finished.last().first().toBool());
+        QTRY_VERIFY(window.view()->vertex_count()>path_vertices);
+        QVERIFY(window.view()->vertex_count()!=previous_vertices);
+        QVERIFY(show->isChecked() && show->isEnabled());
+        QCOMPARE(toggled.size(),0);
+
         show->click();
         window.controller()->filter();
-        QTRY_COMPARE(finished.size(),4);
+        QTRY_COMPARE(finished.size(),5);
         QVERIFY(finished.last().first().toBool());
         QVERIFY(!show->isChecked() && !show->isEnabled());
         QCOMPARE(calculate->text(),QString("Calculate comb"));
