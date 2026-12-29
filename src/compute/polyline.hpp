@@ -97,6 +97,25 @@ inline bool chord_fits(const Points& source, std::size_t first, std::size_t end,
     return true;
 }
 
+inline std::size_t collinear_run_end(const Points& points, std::size_t start, std::size_t limit, double tolerance) {
+    const auto fits = [&](std::size_t end) {
+        return chord_fits(points, start + 1, end, points[start], points[end], tolerance, true);
+    };
+    std::size_t end = start + 1;
+    while (end < limit) {
+        const auto next = end + std::min(end - start, limit - end);
+        if (fits(next)) { end = next; continue; }
+        auto rejected = next;
+        while (rejected - end > 1) {
+            const auto middle = end + (rejected - end) / 2;
+            if (fits(middle)) { end = middle; }
+            else { rejected = middle; }
+        }
+        break;
+    }
+    return end;
+}
+
 // A bounded caller can abandon an outline that is already too large to use.
 // Exceeding the limit returns an empty outline, never a partial one.
 inline std::vector<std::size_t> rdp_indices(const Points& points, double tolerance,

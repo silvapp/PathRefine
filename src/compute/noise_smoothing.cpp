@@ -27,11 +27,14 @@ struct CubicBasisSite {
 
 struct Join {
     Point tangent;
-    Point curvature{};
+    // A tangent arc may meet a straight with a nonzero curvature.
+    // Retry joins always specify both derivatives.
+    std::optional<Point> curvature = Point{};
 };
 
 struct JoinConditions {
     std::optional<Join> start, end;
+    bool beside_line = false;
 };
 
 std::vector<double> fitting_knots(const std::vector<double>& u, std::size_t count, bool periodic) {
@@ -56,11 +59,10 @@ std::vector<double> fitting_knots(const std::vector<double>& u, std::size_t coun
 
 // Tight fillets and broad arcs can have very different sample spacing.
 // Redistribute knots by arc length within each run of similar spacing.
-// Open spans use a single knot at the change, keeping even a short leftover
-// edge from being divided into three intervals. Loops bracket the change
-// with a pair of knots, including at a change across the seam.
+// Bracket large spacing changes between well-sampled arcs. Keep a single
+// knot next to a short residual edge on an open span.
 std::vector<double> mixed_spacing_knots(const std::vector<double>& u, std::size_t control_limit,
-                                        CornerIndices& sparse_edges, bool periodic) {
+                                        CornerIndices& sparse_edges, bool periodic, bool beside_line) {
     const auto last = u.size() - 1;
     struct Boundary { std::size_t index; double offset; };
     const double ratio = periodic ? 2.0 : 1.5;
@@ -75,7 +77,8 @@ std::vector<double> mixed_spacing_knots(const std::vector<double>& u, std::size_
     for (std::size_t i = 1; i < last; ++i) {
         const double width = jump(i);
         if (width > 0) {
-            boundaries.push_back({i, periodic ? width / 3.0 : 0.0});
+            const bool bracket = periodic || (beside_line && std::max(u[i] - u[i-1], u[i+1] - u[i]) > 2.0 * width);
+            boundaries.push_back({i, bracket ? width / 3.0 : 0.0});
             if (per_boundary * boundaries.size() >= control_limit) { return {}; }
         }
     }
@@ -84,7 +87,16 @@ std::vector<double> mixed_spacing_knots(const std::vector<double>& u, std::size_
 
     // Reserve room for the transition knots and clamped ends. Keep at least
     // three source edges per ordinary interval, as in arc-length refinement.
-    const auto reserved = per_boundary * boundaries.size() + 2;
+    auto reserved = per_boundary * boundaries.size() + 2;
+    if (beside_line) {
+        for (std::size_t i = 1; i + 1 < boundaries.size(); ++i) {
+            auto& boundary = boundaries[i];
+            if (boundary.index - boundaries[i-1].index < 3 || boundaries[i+1].index - boundary.index < 3) {
+                boundary.offset = 0.0;
+            }
+            if (boundary.offset > 0) { ++reserved; }
+        }
+    }
     if (reserved >= control_limit) { return {}; }
     const auto budget = control_limit - reserved;
     const auto stride = std::max<std::size_t>(3, (last + budget - 1) / budget);
@@ -216,23 +228,55 @@ std::vector<double> outline_knots(const Points& points, const std::vector<double
     return knots;
 }
 
+// Measure bending over a common arc length, independent of how finely the
+// input was sampled. The squared second difference is proportional to squared
+// curvature at this scale. Reserve extra knots for above-average bends.
+std::vector<double> loop_bend_weights(const Points& points, const std::vector<double>& u,
+                                      const std::vector<double>& knots, double span) {
+    const auto at = [&](double t) { return on_edge(points, u, edge_at(u, t), t); };
+    std::vector<double> weights(knots.size());
+    double mean = 0.0;
+    for (std::size_t i = 4; i + 3 < knots.size(); ++i) {
+        const double t = (knots[i-1] + knots[i]) * .5;
+        if (t <= span || t >= 1.0 - span) { continue; }
+        const Point center = at(t);
+        weights[i] = norm_sq((at(t - span) - center) + (at(t + span) - center));
+        mean += (knots[i] - knots[i-1]) * weights[i];
+    }
+    for (std::size_t i = 4; i + 3 < knots.size(); ++i) {
+        weights[i] = (knots[i] - knots[i-1]) * std::max(0.0, weights[i] - mean);
+    }
+    return weights;
+}
+
+// Bound the ratio of smoothing distance to knot spacing on new subdivisions.
+constexpr double max_span_ratio = 8.0;
+
 // Keep the coarse turn knots and distribute extra controls by arc length.
 std::vector<double> refine_loop_knots(const std::vector<double>& knots, const std::vector<double>& u,
-                                      std::size_t limit) {
+                                      const Points& points, std::size_t limit, double reference_span) {
     if (knots.size() >= limit + 4) { return {}; }
     const auto extra = limit - (knots.size() - 4);
     std::size_t allocated = 0;
     for (std::size_t i = 4; i < knots.size(); ++i) {
         allocated += static_cast<std::size_t>((knots[i] - knots[i-1]) * extra);
     }
+    const auto bends = reference_span > 0.0 ? loop_bend_weights(points, u, knots, reference_span)
+                                            : std::vector<double>{};
+    const double total = std::accumulate(bends.begin(), bends.end(), 0.0);
+    const auto remaining = extra - allocated;
     std::vector<double> refined(4, 0.0);
     refined.reserve(limit + 4);
     for (std::size_t i = 4; i < knots.size(); ++i) {
         const double start = knots[i-1], width = knots[i] - start;
         auto pieces = 1 + static_cast<std::size_t>(width * extra);
-        // Use the remainder on short fillets with at least six source
-        // edges and more than twice the mean sampling density.
-        if (allocated < extra && width > 0.0 && pieces == 1) {
+        if (total > 0.0) {
+            const auto share = static_cast<std::size_t>(remaining * (bends[i] / total));
+            const auto cap = static_cast<std::size_t>(max_span_ratio * width / reference_span);
+            if (cap > pieces) { pieces += std::min(cap - pieces, share); }
+        } else if (allocated < extra && width > 0.0 && pieces == 1) {
+            // On the dense retry grid, use the remainder on short fillets
+            // with at least six edges and twice the mean sampling density.
             const auto edges = edge_at(u, knots[i]) - edge_at(u, start);
             if (edges >= 6 && edges > 2.0 * width * (u.size() - 1)) {
                 ++pieces;
@@ -296,11 +340,16 @@ void add_direction_guide(std::vector<std::vector<double>>& normal, Points& proje
     }
 }
 
+struct DerivativePenalty {
+    double strength = 0.0;
+    double reference_span = 0.0;
+};
+
 // On each cubic knot span the third derivative is constant and depends on
 // four controls. Penalize its squared norm integrated in source arc length.
-// Scaling by the local span width preserves translation and scale invariance.
+// Smoothing lengths are fractions of the source length.
 void add_third_derivative_penalty(std::vector<std::vector<double>>& normal,
-                                  const std::vector<double>& knots, double strength, bool periodic) {
+                                  const std::vector<double>& knots, DerivativePenalty penalty, bool periodic) {
     for (std::size_t i = 0; i + 3 < normal.size(); ++i) {
         const double width = knots[i+4] - knots[i+3];
         const double left_scale = 6.0 * width / (knots[i+4] - knots[i+2]);
@@ -311,13 +360,17 @@ void add_third_derivative_penalty(std::vector<std::vector<double>>& normal,
         // This row evaluates width^3 times the third derivative.
         const std::array<double,4> row{-left, left+middle, -middle-right, right};
         // The penalty scales with the sixth power of the smoothing length.
-        // Cap long approaches at the loop's mean span. On much shorter
-        // spans, limit smoothing to half a span to preserve tight blends.
+        // On the bend-refined grid use one physical distance even when the
+        // knot spacing changes. Otherwise halving the spacing would weaken
+        // smoothing by 64 at the very bends we want to resolve. Shorter
+        // brackets around sharp turns and the seam retain local smoothing.
         const double relative_width = width * (normal.size() - 3);
-        const double scale = periodic && relative_width > 1.0 ? 1.0 / relative_width : 1.0;
+        const bool shared = penalty.reference_span > 0.0 && width * max_span_ratio >= penalty.reference_span;
+        const double local_scale = periodic && relative_width > 1.0 ? 1.0 / relative_width : 1.0;
+        const double scale = shared ? penalty.reference_span / width : local_scale;
         const double cube = scale * scale * scale;
-        const double local_strength = periodic && relative_width < .5
-            ? std::min(strength, 1.0 / 64) : strength;
+        const double local_strength = !shared && periodic && relative_width < .5
+            ? std::min(penalty.strength, 1.0 / 64) : penalty.strength;
         const double weight = 2.0 * width * local_strength * cube * cube;
         for (int j = 0; j < 4; ++j) {
             for (int k = 0; k <= j; ++k) { normal[i+j][j-k] += weight * row[j] * row[k]; }
@@ -328,16 +381,16 @@ void add_third_derivative_penalty(std::vector<std::vector<double>>& normal,
 std::optional<Spline> fit_spline(
     const Points& points, const std::vector<double>& u, const std::vector<double>& weights,
     std::vector<double> knots, const std::vector<std::size_t>& anchors, bool periodic,
-    const JoinConditions& joins, double length, double guide_allowance, double derivative_penalty,
+    const JoinConditions& joins, double length, double guide_allowance, DerivativePenalty penalty,
     std::vector<CubicBasisSite>& sites, const CornerIndices& sparse_edges
 ) {
     // Give each curvature constraint its own local degree of freedom.
-    if (joins.start) {
+    if (joins.start && joins.start->curvature) {
         const double knot = 0.5 * std::min(u[1], knots[4]);
         if (knot <= 0.0) { return std::nullopt; }
         knots.insert(knots.begin() + 4, knot);
     }
-    if (joins.end) {
+    if (joins.end && joins.end->curvature) {
         const double previous = std::max(u[u.size() - 2], knots[knots.size() - 5]);
         const double knot = 0.5 * (1.0 + previous);
         if (knot <= previous || knot >= 1.0) { return std::nullopt; }
@@ -417,7 +470,7 @@ std::optional<Spline> fit_spline(
         }
     }
     if (guide_allowance > 0.0) { add_direction_guide(normal, projected, points, u, knots, guide_allowance); }
-    if (derivative_penalty > 0.0) { add_third_derivative_penalty(normal, knots, derivative_penalty, periodic); }
+    if (penalty.strength > 0.0) { add_third_derivative_penalty(normal, knots, penalty, periodic); }
     std::vector<std::vector<double>> constraints;
     Points values;
     for (const auto anchor : anchors) {
@@ -440,7 +493,9 @@ std::optional<Spline> fit_spline(
             fixed_controls.emplace_back(start ? offset : count - 1 - offset, value);
         };
         fix(1, endpoint + direction * (h / 3.0));
-        fix(2, endpoint + direction * ((h + k) / 3.0) + join.curvature * (h * k / 6.0));
+        if (join.curvature) {
+            fix(2, endpoint + direction * ((h + k) / 3.0) + *join.curvature * (h * k / 6.0));
+        }
     };
     if (joins.start) { constrain_join(*joins.start, true); }
     if (joins.end) { constrain_join(*joins.end, false); }
@@ -507,12 +562,13 @@ std::optional<Spline> fit_spline(
 
 // A trapezoid on squared vertex residuals can overestimate the error
 // where the source crosses the fit. Integrate the actual piecewise linear
-// input for the last whole-loop trial. Between consecutive source vertices
+// input on the refined loop grids. Between consecutive source vertices
 // and knots the residual is cubic. Five-point Gauss-Lobatto integrates its
 // squared norm exactly, including both endpoints of every panel.
 std::optional<Spline> fit_integrated_loop(
     const Points& points, const std::vector<double>& u, const std::vector<double>& weights,
-    const std::vector<double>& knots, double length, double tolerance, double error_budget
+    const std::vector<double>& knots, double length, double tolerance, double error_budget,
+    bool check_vertex_rms, double reference_span
 ) {
     std::vector<double> parameters{0.0}, quadrature{0.0};
     Points samples{points.front()};
@@ -550,13 +606,23 @@ std::optional<Spline> fit_integrated_loop(
         auto fit_weights = quadrature;
         for (int step = 0; step < 6; ++step) {
             auto fit = fit_spline(samples, parameters, fit_weights, knots, {0, samples.size() - 1},
-                                  true, {}, length, 0, strength, sites, {});
+                                  true, {}, length, 0, {strength, reference_span}, sites, {});
             if (!fit) { break; }
             double error = 0.0;
             for (std::size_t i = 0; i < sites.size(); ++i) {
                 error += quadrature[i] * distance_sq(sites[i].evaluate(fit->control), samples[i]);
             }
             if (!(error <= error_budget)) { break; }
+            // On the regular control budget, also meet the same vertex
+            // RMS bound as the other candidates on this grid.
+            if (check_vertex_rms) {
+                double vertex_error = 0.;
+                for (std::size_t j = 0; j < vertices.size(); ++j) {
+                    const auto i = vertices[j];
+                    vertex_error += weights[j] * distance_sq(sites[i].evaluate(fit->control), points[j]);
+                }
+                if (!(vertex_error <= error_budget)) { break; }
+            }
             if (spline_within_deviation(*fit, fit->derivative(), points, u, tolerance, nullptr)) { return fit; }
             // Give vertices close to the limit at least their original
             // trapezoid weight, then double it on subsequent violations.
@@ -683,7 +749,7 @@ SpanResult sample_fitted_runs(SpanResult plan, const AdaptiveOptions* adaptive, 
                 curve.knots.push_back(start);
                 curve.control.resize(curve.control.size() - 2);
                 curve.control.push_back(shift + join.tangent * ((b - a) / 3.0)
-                                        - join.curvature * (a * b / 6.0));
+                                        - join.curvature.value() * (a * b / 6.0));
             }
             for (auto i = std::size_t{4}; i+4 < fit.spline.knots.size(); ++i) {
                 const double knot = map(fit.spline.knots[i]);
@@ -811,7 +877,7 @@ std::optional<SpanResult> try_smooth_span(
     auto coarse_outline = rdp_indices(local, coarse_outline_scale * tolerance, outline_limit);
     const bool long_span = size > max_fit_controls && coarse_outline.empty();
     // Retry pieces already have fixed join conditions. Keep their local solves bounded.
-    if (long_span && (joins.start || joins.end)) { return std::nullopt; }
+    if (long_span && !joins.beside_line && (joins.start || joins.end)) { return std::nullopt; }
     for (double& value : u) { value /= length; }
     for (std::size_t i = 1; i < size; ++i) {
         if (!(u[i] > u[i - 1])) {
@@ -848,17 +914,17 @@ std::optional<SpanResult> try_smooth_span(
     const auto supported = (size - 1) / 3 + 3;
     const auto limit = long_span ? supported : control_limit;
     CornerIndices sparse_edges;
-    auto mixed = mixed_spacing_knots(u, limit, sparse_edges, periodic);
+    auto mixed = mixed_spacing_knots(u, limit, sparse_edges, periodic, joins.beside_line);
     if (mixed.size() < min_controls + 4) { mixed.clear(); }
     // Compare every candidate for this span with the same measure.
     const auto metric = !mixed.empty() ? FitMetric::total_variation :
                         periodic ? FitMetric::curvature_energy : FitMetric::jerk;
     struct FittedSpan { Spline spline; double score; };
     auto candidate = [&](std::vector<double> knots, double guide_allowance,
-                         std::vector<bool>* failures, double derivative_penalty = 0.0,
+                         std::vector<bool>* failures, DerivativePenalty penalty = {},
                          const CornerIndices& gaps = {}) -> std::optional<FittedSpan> {
         auto fit = fit_spline(local, u, weights, std::move(knots), anchors, periodic,
-                              joins, length, guide_allowance, derivative_penalty, sites, gaps);
+                              joins, length, guide_allowance, penalty, sites, gaps);
         if (!fit) { return std::nullopt; }
         const auto& spline = *fit;
         double squared_error = 0.0;
@@ -879,7 +945,7 @@ std::optional<SpanResult> try_smooth_span(
         // Squaring the third derivative gives a sixth power of length. These
         // strengths correspond to smoothing over two and one local knot spans.
         for (double strength : {64.0, 1.0}) {
-            auto smoother = candidate(knots, guide, nullptr, strength);
+            auto smoother = candidate(knots, guide, nullptr, {strength});
             if (smoother && smoother->score < best->score) { best = std::move(smoother); }
         }
         return best;
@@ -894,7 +960,7 @@ std::optional<SpanResult> try_smooth_span(
         const auto refinement_limit = std::min(control_limit, supported);
         if (!mixed.empty()) {
             // Smooth over half a local knot span without flattening the fillets.
-            fit = candidate(std::move(mixed), 0.0, nullptr, 1.0 / 64.0, sparse_edges);
+            fit = candidate(std::move(mixed), 0.0, nullptr, {1.0 / 64.0}, sparse_edges);
         }
         for (;;) {
             auto trial = fair_candidate(fitting_knots(u, count, true), 0.0,
@@ -922,6 +988,12 @@ std::optional<SpanResult> try_smooth_span(
         if (!periodic) {
             for (;;) {
                 fit = candidate(fitting_knots(u, count, false), 0.0, count == control_limit ? &failed_edges : nullptr);
+                // Removing the long approaches can leave a regular arc.
+                // Compare one finer grid before accepting a coarse fit.
+                if (fit && joins.beside_line && mixed.empty() && count * 2 <= std::min(control_limit, supported)) {
+                    auto trial = candidate(fitting_knots(u, count * 2, false), 0.0, nullptr);
+                    if (trial && trial->score < fit->score) { fit = std::move(trial); }
+                }
                 if (fit || count == control_limit) { break; }
                 count = std::min(control_limit, count * 2);
             }
@@ -930,6 +1002,13 @@ std::optional<SpanResult> try_smooth_span(
         std::optional<FittedSpan> outline_fit;
         CornerIndices previous_outline;
         std::vector<double> coarse_periodic;
+        // A loop starting on a smooth side can already pass the uniform
+        // fit. Compare a bend-refined grid if the input supports the full
+        // budget. When all controls are in use, start from the outline.
+        if (periodic && fit && supported >= control_limit) {
+            coarse_periodic = fit->spline.control.size() < control_limit ? fit->spline.knots :
+                outline_knots(local, u, coarse_outline, tolerance, length, OutlineGrid::sparse_periodic);
+        }
         for (double scale = coarse_outline_scale; scale >= 0.125; scale *= 0.5) {
             auto outline = scale == coarse_outline_scale ? std::move(coarse_outline)
                                                          : rdp_indices(local, scale * tolerance, outline_limit);
@@ -942,8 +1021,8 @@ std::optional<SpanResult> try_smooth_span(
                 if (sparse.size() - 4 >= min_controls && sparse.size() - 4 <= control_limit) {
                     // A short transition can fall between input samples.
                     // Keep the penalty over half or a quarter of a span.
-                    outline_fit = candidate(sparse, 0.0, nullptr, 1.0 / 64.0);
-                    if (!outline_fit) { outline_fit = candidate(sparse, 0.0, nullptr, 1.0 / 4096.0); }
+                    outline_fit = candidate(sparse, 0.0, nullptr, {1.0 / 64.0});
+                    if (!outline_fit) { outline_fit = candidate(sparse, 0.0, nullptr, {1.0 / 4096.0}); }
                     if (outline_fit) { break; }
                     if (scale == coarse_outline_scale) { coarse_periodic = std::move(sparse); }
                 }
@@ -952,45 +1031,49 @@ std::optional<SpanResult> try_smooth_span(
                                        periodic ? OutlineGrid::periodic : OutlineGrid::open);
             previous_outline = std::move(outline);
             if (knots.size() - 4 < min_controls) { continue; }
-            // Sparse edges provide interior observations even beside a
-            // sharp turn. Try those before using the direction guide,
-            // which can introduce ripples on the adjoining smooth arc.
+            // Try the unguided fit first, with interior observations
+            // on any sparse edges. The direction guide can introduce
+            // ripples on a smooth arc adjoining a tight bend.
             // The sixth-power weight for sqrt(2) knot spans is eight.
-            if (!periodic && !mixed.empty() && !sparse_edges.empty()) {
-                outline_fit = candidate(knots, 0.0, nullptr, 8.0, sparse_edges);
+            if (!periodic && !mixed.empty() && (joins.beside_line || !sparse_edges.empty())) {
+                outline_fit = candidate(knots, 0.0, nullptr, {8.0}, sparse_edges);
                 if (outline_fit) { break; }
             }
             outline_fit = fair_candidate(knots, tolerance);
             if (outline_fit) { break; }
         }
-        // A tight RMS budget can require more support on the long sides.
-        // Refine before accepting a dense guided fit or splitting the loop.
-        auto needs_refinement = [&] {
-            return !coarse_periodic.empty() && (!outline_fit || outline_fit->spline.control.size() > control_limit);
-        };
-        if (needs_refinement()) {
-            const auto refined = refine_loop_knots(coarse_periodic, u, std::min(control_limit, supported));
-            if (!refined.empty()) {
+        if (!coarse_periodic.empty()) {
+            // Sparse blend chords and dense noisy sides can share a loop.
+            // Compare a fit weighted over the full chords before resorting
+            // to weaker smoothing or a denser grid.
+            const auto try_integrated = [&](const std::vector<double>& knots, double reference_span) {
+                if (knots.empty()) { return; }
+                auto curve = fit_integrated_loop(local, u, weights, knots, length, tolerance, error_budget,
+                                                 knots.size() - 4 <= control_limit, reference_span);
+                if (!curve) { return; }
+                const double score = fitting_score(curve->derivative(), length, metric);
+                if (std::isfinite(score) && (!outline_fit || score < outline_fit->score)) {
+                    outline_fit = FittedSpan{std::move(*curve), score};
+                }
+            };
+            const auto needs_refinement = [&] {
+                return !fit && (!outline_fit || outline_fit->spline.control.size() > control_limit);
+            };
+            const auto budget = std::min(control_limit, supported);
+            const double span = 1.0 / (budget - 3);
+            const auto refined = refine_loop_knots(coarse_periodic, u, local, budget, span);
+            try_integrated(refined, span);
+            if (!refined.empty() && needs_refinement()) {
                 for (double strength : {1.0 / 64.0, 1.0 / 512.0, 1.0 / 4096.0}) {
-                    auto trial = candidate(refined, 0.0, nullptr, strength);
+                    auto trial = candidate(refined, 0.0, nullptr, {strength, span});
                     if (!trial) { continue; }
                     if (!outline_fit || trial->score < outline_fit->score) { outline_fit = std::move(trial); }
                     break;
                 }
             }
-        }
-        if (needs_refinement()) {
-            // Allow one more doubling for a whole-loop solve against the
-            // continuous source, still limited by the available input edges.
-            const auto knots = refine_loop_knots(coarse_periodic, u, std::min(2 * control_limit, supported));
-            if (!knots.empty()) {
-                auto curve = fit_integrated_loop(local, u, weights, knots, length, tolerance, error_budget);
-                if (curve) {
-                    const double score = fitting_score(curve->derivative(), length, metric);
-                    if (std::isfinite(score) && (!outline_fit || score < outline_fit->score)) {
-                        outline_fit = FittedSpan{std::move(*curve), score};
-                    }
-                }
+            if (needs_refinement()) {
+                const auto dense = refine_loop_knots(coarse_periodic, u, local, std::min(2 * control_limit, supported), 0.0);
+                try_integrated(dense, 0.0);
             }
         }
         if (!outline_fit) { outline_fit = fair_candidate(fitting_knots(u, count, periodic), tolerance); }
@@ -1001,7 +1084,7 @@ std::optional<SpanResult> try_smooth_span(
         // broad arc. Try smoothing over a full and a half knot span without
         // pulling the control polygon toward each turn of the outline.
         for (double strength : {1.0, 1.0 / 64.0}) {
-            auto trial = candidate(mixed, 0.0, nullptr, strength, sparse_edges);
+            auto trial = candidate(mixed, 0.0, nullptr, {strength}, sparse_edges);
             if (trial && (!fit || trial->score < fit->score)) { fit = std::move(trial); }
         }
     }
@@ -1228,6 +1311,90 @@ SpanResult smooth_span(const Points& points, double tolerance, SpanSampling samp
     return joined;
 }
 
+// A long chord, even one including a tiny collinear remainder, can be
+// part of a sampled arc. Check the XYZ chords outside the entire run.
+bool continues_bend(const Points& points, std::size_t start, std::size_t end, bool closed) {
+    const auto count = points.size() - 1;
+    const Point move = points[end] - points[start];
+    const double length = norm(move);
+    for (bool forward : {false, true}) {
+        const auto available = forward ? count - end : start;
+        if (!closed && !available) { continue; }
+        const auto neighbor = [&](std::size_t step) {
+            const auto i = (forward ? end + step - 1 : start + count - step) % count;
+            return points[i+1] - points[i];
+        };
+        const Point adjacent = neighbor(1);
+        const double step = norm(adjacent);
+        // Nearly parallel moves can be successive pieces of a long line.
+        // A run of similarly spaced turning chords is a sampled bend.
+        if (dot(move, adjacent) <= 0. || direction_angle(move, adjacent) < 1e-4) { continue; }
+        if (2. * step >= length) { return true; }
+        if (!closed && available < 2) { continue; }
+
+        // Even an isolated long chord can belong to a sparsely sampled
+        // arc. Compare the oriented inverse radii of consecutive triples.
+        const Point outer = neighbor(2);
+        if (dot(adjacent, outer) <= 0.) { continue; }
+        const Point unit = adjacent / step;
+        const Point here = cross(move / length, unit) * (2. / norm(move + adjacent));
+        const Point next = cross(unit, outer / norm(outer)) * (2. / norm(adjacent + outer));
+        if (distance_sq(here, next) <= .25 * std::max(norm_sq(here), norm_sq(next))) { return true; }
+    }
+    return false;
+}
+
+// Compare travel to the normal sampling step, independently of model size.
+// Only group forward XYZ moves that agree to within coordinate rounding.
+std::vector<bool> long_straight_edges(const Points& points, double tolerance, bool closed) {
+    const auto last = points.size() - 1;
+    std::vector<double> lengths(last);
+    for (std::size_t i = 0; i < last; ++i) { lengths[i] = norm(points[i+1] - points[i]); }
+    const auto median = lengths.begin() + last / 2;
+    std::nth_element(lengths.begin(), median, lengths.end());
+    const double minimum = 8.0 * *median;
+    const double precision = std::min(.00001, .01 * tolerance);
+    std::vector<bool> linear(last);
+    std::size_t first_end = 0, last_start = 0;
+    for (std::size_t start = 0; start < last;) {
+        const auto end = collinear_run_end(points, start, last, precision);
+        if (start == 0) { first_end = end; }
+        if (end == last) { last_start = start; }
+        const bool long_run = norm(points[end] - points[start]) >= minimum;
+        if ((start == 0 && end == last) ||
+            (long_run && !continues_bend(points, start, end, closed))) {
+            std::fill(linear.begin() + start, linear.begin() + end, true);
+        }
+        start = end;
+    }
+    // The file can start partway along a straight. Check its two halves
+    // together while retaining the exact starting vertex in the output.
+    if (closed && norm(points[first_end] - points[last_start]) >= minimum &&
+        !continues_bend(points, last_start, first_end, true)) {
+        Points wrap(points.begin() + last_start, points.end());
+        wrap.insert(wrap.end(), points.begin() + 1, points.begin() + first_end + 1);
+        if (chord_fits(wrap, 1, wrap.size() - 1, wrap.front(), wrap.back(), precision, true)) {
+            std::fill(linear.begin() + last_start, linear.end(), true);
+            std::fill(linear.begin(), linear.begin() + first_end, true);
+        }
+    }
+    return linear;
+}
+
+// Only align nearly tangent approaches. Leave sharp turns independent.
+std::optional<Join> line_join(Point line, Point chord, Point next) {
+    const double turn = direction_angle(line, chord);
+    if (turn > std::acos(-1.) / 60.) { return std::nullopt; }
+    // On a circular arc the first chord turns by half a step. Only
+    // impose zero curvature when the initial turn is less than half
+    // that estimate, as on a blend easing away from a straight.
+    const double step = norm(chord);
+    const double estimated = direction_angle(chord, next) * step / (step + norm(next));
+    Join join{line / norm(line), std::nullopt};
+    if (turn < .5 * estimated) { join.curvature = Point{}; }
+    return join;
+}
+
 } // namespace
 
 void validate_options(const NoiseOptions& options) {
@@ -1249,26 +1416,55 @@ Points smooth_polyline(Points points, const NoiseOptions& options, CornerIndices
     if (tolerance == 0 || points.size() < 4) {
         return adaptive ? adaptive_resample_polyline(std::move(points),*adaptive,protected_corners) : points;
     }
-    auto corners = remove_consecutive_duplicates(points, protected_corners);
+    auto anchors = remove_consecutive_duplicates(points, protected_corners);
     if (points.size() < 4) {
-        if (protected_corners) { *protected_corners = std::move(corners); }
+        if (protected_corners) { *protected_corners = std::move(anchors); }
         return adaptive ? adaptive_resample_polyline(std::move(points),*adaptive,protected_corners) : points;
     }
     const SpanSampling sampling{adaptive};
     const bool closed = same_point(points.front(), points.back());
-    const auto fit_span = [&](const Points& input, std::optional<std::size_t> seam, bool periodic) {
-        auto plan = smooth_span(input,tolerance,sampling,splines != nullptr,seam,periodic);
+    const auto linear = long_straight_edges(points, tolerance, closed);
+    // Fit boundaries are local to this stage. Only detector anchors are
+    // reported and passed on, even when they coincide with a line end.
+    CornerIndices corners, anchor_slots;
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        const bool anchor = anchor_slots.size() < anchors.size() && anchors[anchor_slots.size()] == i;
+        const bool boundary = i == 0 ? closed && (linear.front() || linear.back())
+                                     : i < linear.size() && linear[i-1] != linear[i];
+        if (anchor) { anchor_slots.push_back(corners.size()); }
+        if (anchor || boundary) { corners.push_back(i); }
+    }
+    const auto fit_span = [&](const Points& input, std::optional<std::size_t> seam, bool periodic,
+                              std::size_t start, std::size_t end) {
+        if (linear[start] || input.size() < 4) { return sampling.polyline(input, seam); }
+        JoinConditions joins;
+        const auto before = start ? start-1 : linear.size()-1;
+        const auto after = end == linear.size() ? 0 : end;
+        if ((start || closed) && linear[before]) {
+            joins.beside_line = true;
+            if (!std::binary_search(anchors.begin(), anchors.end(), start)) {
+                joins.start = line_join(points[before+1] - points[before], input[1] - input[0], input[2] - input[1]);
+            }
+        }
+        if ((end < linear.size() || closed) && linear[after]) {
+            joins.beside_line = true;
+            if (!std::binary_search(anchors.begin(), anchors.end(), after)) {
+                const auto last = input.size() - 1;
+                joins.end = line_join(points[after+1] - points[after], input[last] - input[last-1],
+                                      input[last-1] - input[last-2]);
+            }
+        }
+        auto plan = smooth_span(input,tolerance,sampling,splines != nullptr,seam,periodic,joins);
         return sample_fitted_runs(std::move(plan),sampling.adaptive,periodic,splines != nullptr);
     };
     if (corners.empty()) {
-        auto span = fit_span(points,std::nullopt,closed);
+        auto span = fit_span(points,std::nullopt,closed,0,linear.size());
         if (splines) { *splines = std::move(span.ranges); }
         return std::move(span.points);
     }
-    const auto original_corners = closed && adaptive ? corners : CornerIndices{};
     std::size_t output_start = 0;
     auto fit_range = [&](std::size_t start, std::size_t end) {
-        auto span = fit_span(Points(points.begin() + start, points.begin() + end + 1),std::nullopt,false);
+        auto span = fit_span(Points(points.begin() + start, points.begin() + end + 1), std::nullopt, false, start, end);
         if (splines) {
             append_ranges(*splines, span.ranges, output_start);
             output_start += span.points.size()-1;
@@ -1280,7 +1476,7 @@ Points smooth_polyline(Points points, const NoiseOptions& options, CornerIndices
         Points wrapped(points.begin() + corners.back(), points.end());
         const std::size_t seam = wrapped.size() - 1;
         wrapped.insert(wrapped.end(), points.begin() + 1, points.begin() + corners.front() + 1);
-        const auto wrap = fit_span(wrapped,seam,false);
+        const auto wrap = fit_span(wrapped,seam,false,corners.back(),corners.front());
         result.assign(wrap.points.begin() + *wrap.seam, wrap.points.end());
         const bool split = splines && append_ranges(*splines, wrap.ranges, 0, double(*wrap.seam));
         output_start = result.size()-1;
@@ -1301,11 +1497,14 @@ Points smooth_polyline(Points points, const NoiseOptions& options, CornerIndices
         result = filter_between_corners(points, corners, fit_range);
     }
     if (closed && adaptive && result.size() < 4) {
-        *protected_corners = original_corners;
+        if (protected_corners) { *protected_corners = std::move(anchors); }
         if (splines) { splines->clear(); }
         return points;
     }
-    *protected_corners = std::move(corners);
+    if (protected_corners) {
+        for (std::size_t i = 0; i < anchors.size(); ++i) { anchors[i] = corners[anchor_slots[i]]; }
+        *protected_corners = std::move(anchors);
+    }
     return result;
 }
 

@@ -190,8 +190,30 @@ fluctuations rejected during candidate selection do not count as skipped.
 
 ### Cubic B-spline fitting
 
-The filter processes cutting segments in parallel. Within each segment it fits the spans
-between protected corners in path order. Large fits can also use idle workers to assemble a single spline system
+The filter keeps long straight moves linear even with **Corner detection** off.
+A candidate must span at least eight times the median XYZ step of the cutting
+segment. Consecutive moves in the same direction count
+as one straight when their vertices follow the chord in order within 0.00001 mm
+or 1% of **Noise allowance**, whichever is smaller.
+
+The fitter checks both sides of each candidate, including across a loop's
+start point. Long chords in a bend stay in the fit when neighboring chords
+turn and have comparable lengths. For an isolated long chord, the fitter
+also compares the bending direction and curvature of consecutive triples of
+points in 3D. This lets **Corner rounding** use longer chords on broad arcs
+without splitting the spline there. A fully straight segment stays linear
+regardless of length. Fitting preserves its original vertices.
+**Adaptive resampling** and **Collinear filter** can still simplify them.
+
+The fitter uses the exact line ends as local boundaries. They do not add
+markers to **Corner detection**. At an unprotected join within 3° of the
+straight, the fit matches its tangent. If the first chord turns by less than
+half the angle expected from the next turn at constant curvature, the fit
+also starts or ends with zero curvature. Sharper joins keep independent tangents.
+
+The filter processes cutting segments in parallel. Within each segment it fits
+the remaining spans between straight moves and protected corners in path order.
+Large fits can also use idle workers to assemble a single spline system
 and integrate curvature on its fitted pieces. Sums retain their source order. To reduce waves
 near bends, it also fits a curve whose tangents follow local averages of the
 input direction. A tolerance-scale outline places knots around bends. When this
@@ -205,7 +227,7 @@ outline-guided and arc-length fits. On open spans with regular sampling it
 scores accepted candidates by integrating the squared third derivative with
 respect to normalized source arc length.
 
-On closed loops without protected corners, the fitter compares evenly spaced
+On closed loops without long straights or protected corners, the fitter compares evenly spaced
 knots along the input arc length, including across the seam. It tries finer
 spacing even after a fit meets the position limits, subject to the control
 budget and available input points. The score also accounts for changes in
@@ -214,9 +236,10 @@ curvature and in the plane of bending.
 For paths with uneven sampling, the fitter also tries a grid with local knot
 spacing if the control budget allows it. On open spans it places a simple knot
 where one edge is more than 1.5 times as long as its neighbor. On closed loops
-it brackets length ratios above 2 with a pair of simple knots. These knots let
-a densely sampled blend meet a broad arc or a long straight without introducing
-a corner. Within each run of similar spacing the fitter distributes knots by
+it brackets length ratios above 2 with a pair of simple knots. Open fits
+next to straight moves also use these pairs when both runs have at least
+three edges. This lets a densely sampled blend meet a broad arc without
+introducing a corner. Within each run of similar spacing the fitter distributes knots by
 arc length. For runs of one or two edges, the fit also measures each edge at
 its one-third and two-thirds points. On open spans the fitter also tries these
 extra samples with the outline knots before using the direction guide.
@@ -230,27 +253,35 @@ each bend with the offset expected at a sharp turn. For an isolated rounded
 bend, it centers the knots on the local tip and can add a second pair to follow
 the blend without adding knots along the rest of the path. When several
 outline vertices describe one bend, the fitter can place knots farther apart
-on the longer approach. The smoothing distance used for the third-derivative
-penalty is based on the smaller of the local and mean knot spans. On spans
-shorter than half the mean, the fitter limits smoothing to half a local span.
-This keeps a long arc from distorting the curvature of an adjoining fillet.
+on the longer approach. On this outline grid the smoothing distance used for
+the third-derivative penalty is based on the smaller of the local and mean
+knot spans. On spans shorter than half the mean, the fitter limits smoothing
+to half a local span to keep a long arc from distorting an adjoining fillet.
 The exact start of the loop can also receive extra knots to keep noise near
 the seam local. If fitting the sides requires more knots, the fitter can
 subdivide the coarse intervals in proportion to arc length while keeping
-the knots around the bends. Unused subdivisions can refine densely sampled
-fillets.
+the knots around the bends.
 
-For difficult loops, the fitter tries a finer grid before splitting the path.
+On the first refined grid, the fitter assigns spare knots to bends with
+above-average squared curvature, estimated over the same arc length along
+the loop. It uses a common smoothing distance across the resulting spans
+so shorter knot spacing on a rounded corner does not weaken the penalty.
+Very short intervals around sharp turns and the fixed seam retain local
+smoothing. A denser retry can use spare knots for densely sampled fillets.
+
+For difficult loops, the fitter refines the coarse grid before splitting the path.
 The initial fits estimate mean squared error from the vertices using the
 trapezoidal rule. This can overestimate the error when the input crosses
-the fit between vertices. The finer trial uses five-point Gauss–Lobatto
+the fit between vertices. The refined grids use five-point Gauss–Lobatto
 quadrature on each input edge, split at spline knots, to integrate the
-squared error exactly. It can give more weight to individual high errors
-when solving for the curve. The acceptance check uses the original quadrature
-weights and the same RMS limit. The continuous deviation check still bounds
+squared error exactly. The solver can give more weight to individual high
+errors, while the acceptance check uses the original quadrature weights.
+Within the usual control budget the integrated fit must also meet the vertex
+RMS limit. A second refinement can double the control budget and use the
+integrated RMS alone. The continuous deviation check still bounds
 the entire curve against the full input polyline at **Noise allowance**.
 
-The turns stay free to move within tolerance.
+Turns inside a fitted span stay free to move within tolerance.
 With **Corner detection** off, the curvature comb can still show tall teeth
 where the curve has to follow a sharp turn within that tolerance.
 

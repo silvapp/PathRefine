@@ -170,7 +170,7 @@ FilterEditor::FilterEditor(FilterStage stage,QWidget* parent) : QWidget(parent),
     } else if (stage_.is_noise()) {
         const auto& o=std::get<NoiseOptions>(stage_.options);
         field("tolerance","Noise allowance",o.tolerance,"mm",
-            "Maximum fitted curve deviation from the input.");
+            "Maximum fitted curve deviation from the input. Long straight moves stay linear.");
     } else if (const auto* o=std::get_if<CollinearOptions>(&stage_.options)) {
         field("tolerance","Collinear tolerance",o->tolerance,"mm",
             "Maximum distance from a removed point to its replacement chord. Zero bypasses the filter.");
