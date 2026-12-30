@@ -247,6 +247,15 @@ When comparing candidates for these paths,
 the fitter integrates the magnitudes of the third derivative and curvature
 change rates. This favors a single short transition over repeated oscillations.
 
+When a blend leaves a straight with zero curvature, the fitter also checks
+where it meets an arc. The point spacing can stay nearly constant through
+this transition. The fitter looks for low curvature followed by three
+consistent turns in 3D. If the spacing grid misses the start of the arc,
+it tries a simple knot there and a denser grid on the blend. The knot
+allows the curvature to change continuously without fixing the curve to
+that vertex. The fitter compares the candidates by total variation and
+keeps the same RMS and **Noise allowance** limits.
+
 If these grids cannot fit a closed loop, the fitter tries a sparse outline
 before using the denser direction-guided fit. It compares a short chord across
 each bend with the offset expected at a sharp turn. For an isolated rounded

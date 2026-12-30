@@ -499,19 +499,26 @@ private slots:
     void rounded_semicircle_data() {
         QTest::addColumn<double>("deviation");
         QTest::addColumn<double>("allowance");
-        QTest::newRow("wide blends") << 10. << .1;
-        QTest::newRow("tight allowance") << 10. << .015;
-        QTest::newRow("short residual edges") << 6. << .025;
-        QTest::newRow("narrow blends") << 1. << .025;
-        QTest::newRow("blend below noise allowance") << .01 << .025;
-        QTest::newRow("sharp turns") << 0. << .1;
+        QTest::addColumn<double>("chord");
+        QTest::addColumn<double>("max_excess");
+        QTest::newRow("wide blends") << 10. << .1 << .001 << .015;
+        QTest::newRow("tight allowance") << 10. << .015 << .001 << .015;
+        QTest::newRow("short residual edges") << 6. << .025 << .001 << .015;
+        QTest::newRow("similar blend and arc spacing") << 5. << .01 << .001 << .001;
+        QTest::newRow("coarse blend sampling") << 5. << .01 << .01 << .002;
+        QTest::newRow("bracketed shoulder") << .8 << .025 << .0005 << .01;
+        QTest::newRow("narrow blends") << 1. << .025 << .001 << .015;
+        QTest::newRow("blend below noise allowance") << .01 << .025 << .001 << .015;
+        QTest::newRow("sharp turns") << 0. << .1 << .001 << .015;
     }
 
     void rounded_semicircle() {
         QFETCH(double, deviation);
         QFETCH(double, allowance);
+        QFETCH(double, chord);
+        QFETCH(double, max_excess);
         const auto doc = Document::import_file(QFINDTESTDATA("../Toolpath_Testing/semicircle_r50_with_straights.nc"));
-        const CornerRoundingOptions rounding{deviation, .001};
+        const CornerRoundingOptions rounding{deviation, chord};
         const auto result = filter_path(doc.source, {{deviation > 0., rounding}, {true, NoiseOptions{allowance}}});
         if (deviation > 0.) { QVERIFY(result.rounding && result.rounding->rounded == 2); }
         const auto rounded = round_corners(precise_points(doc.source.segments.front().points), rounding);
@@ -572,7 +579,49 @@ private slots:
             QVERIFY(std::abs(direction_angle(v.evaluate(1), {1,0,0}) - std::acos(0.)) < .01);
         }
         variation += std::abs(previous);
-        QVERIFY(variation < 2 * (left + right + 1. / 50) + .015);
+        QVERIFY(variation < 2 * (left + right + 1. / 50) + max_excess);
+    }
+
+    void smooth_blend_to_reverse_arc_data() {
+        QTest::addColumn<double>("chord");
+        QTest::addColumn<int>("half");
+        QTest::newRow("both shoulders in XY") << .001 << 0;
+        QTest::newRow("leading blend in XZ") << .0005 << -1;
+        QTest::newRow("trailing blend in XZ") << .01 << 1;
+    }
+
+    void smooth_blend_to_reverse_arc() {
+        QFETCH(double, chord);
+        QFETCH(int, half);
+        auto source = Document::import_file(QFINDTESTDATA("../Toolpath_Testing/semicircle_r50_with_straights.nc")).source;
+        if (half) {
+            auto& points = source.segments.front().points;
+            for (auto& p : points) { std::swap(p.y, p.z); }
+            const auto middle = points.begin() + points.size() / 2;
+            if (half < 0) { points.erase(middle + 1, points.end()); }
+            else { points.erase(points.begin(), middle); }
+        }
+        const auto result = filter_path(source, {{true, CornerRoundingOptions{5., chord}}, {true, NoiseOptions{.01}}});
+        const auto comb = calculate_curvature_comb(result.path.segments, .1);
+        // In these two windows the normal turns from the blend toward
+        // the R50 center. The signed curvature must not turn back.
+        for (int side : {-1, 1}) {
+            if (half && side != half) { continue; }
+            std::vector<double> samples;
+            for (const auto& run : comb) {
+                for (const auto& tooth : run) {
+                    const double x = side * tooth.position.x;
+                    if (x >= 47. && x <= 52.) {
+                        samples.push_back(std::copysign(norm(tooth.curvature), side * tooth.curvature.x));
+                    }
+                }
+            }
+            QVERIFY(samples.size() > 100);
+            if (side > 0) { std::reverse(samples.begin(), samples.end()); }
+            QVERIFY(samples.front() > .06);
+            QVERIFY(samples.back() < -.018);
+            QVERIFY(std::is_sorted(samples.rbegin(), samples.rend()));
+        }
     }
 
     void fillets_between_long_edges_and_broad_arcs() {

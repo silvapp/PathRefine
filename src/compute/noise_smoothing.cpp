@@ -57,6 +57,23 @@ std::vector<double> fitting_knots(const std::vector<double>& u, std::size_t coun
     return knots;
 }
 
+// Both grids distribute simple knots in arc length between transitions.
+void append_interior_knots(std::vector<double>& knots, double lo, double hi, std::size_t spans) {
+    for (std::size_t j = 1; j < spans; ++j) {
+        knots.push_back(lo + (hi - lo) * (double(j) / spans));
+    }
+}
+
+std::vector<double> finish_grid(std::vector<double> knots, std::size_t control_limit) {
+    knots.push_back(1.0);
+    if (knots.size() > control_limit + 1 ||
+        std::adjacent_find(knots.begin() + 3, knots.end(), std::greater_equal<double>()) != knots.end()) {
+        return {};
+    }
+    knots.insert(knots.end(), 3, 1.0);
+    return knots;
+}
+
 // Tight fillets and broad arcs can have very different sample spacing.
 // Redistribute knots by arc length within each run of similar spacing.
 // Bracket large spacing changes between well-sampled arcs. Keep a single
@@ -106,21 +123,74 @@ std::vector<double> mixed_spacing_knots(const std::vector<double>& u, std::size_
         const auto [end, right] = boundaries[i];
         const double lo = u[first] + left, hi = u[end] - right;
         if (first != 0 || left > 0) { knots.push_back(lo); }
-        const auto spans = std::max<std::size_t>(1, (end - first) / stride);
-        for (std::size_t j = 1; j < spans; ++j) {
-            knots.push_back(lo + (hi - lo) * (double(j) / spans));
-        }
+        append_interior_knots(knots, lo, hi, (end - first) / stride);
         if (right > 0) { knots.push_back(hi); }
         if (end - first < 3) {
             for (auto edge = first; edge < end; ++edge) { sparse_edges.push_back(edge); }
         }
     }
-    knots.push_back(1.0);
-    if (std::adjacent_find(knots.begin() + 3, knots.end(), std::greater_equal<double>()) != knots.end()) {
-        return {};
+    return finish_grid(std::move(knots), control_limit);
+}
+
+// The vector's magnitude is the reciprocal circumradius. Its direction
+// distinguishes opposite turns and changes of bending plane in XYZ.
+Point oriented_curvature(Point a, Point b) {
+    const double chord = norm(a + b);
+    if (chord == 0.) { return {}; }
+    return cross(a / norm(a), b / norm(b)) * (2. / chord);
+}
+
+// A blend can reach a circular arc with almost no change in point spacing.
+// Look inward from each straight for a nearly flat shoulder followed by
+// three consistent curvatures. A simple knot keeps the join free to move.
+std::vector<double> blend_arc_knots(const Points& points, const std::vector<double>& u,
+                                    const JoinConditions& joins, const std::vector<double>& mixed,
+                                    std::size_t limit) {
+    const auto last = points.size() - 1;
+    const auto arc_start = [&](const std::optional<Join>& join, bool reverse) {
+        const auto boundary = reverse ? last : 0;
+        if (!join || !join->curvature) { return boundary; }
+        const auto at = [&](std::size_t offset) {
+            const auto i = reverse ? last - offset : offset;
+            return oriented_curvature(points[i] - points[i-1], points[i+1] - points[i]);
+        };
+        for (std::size_t i = 3; i + 3 <= last; ++i) {
+            const Point here = at(i);
+            const double quarter_sq = norm_sq(here) / 16.;
+            if (norm_sq(at(i-1)) < quarter_sq && distance_sq(here, at(i+1)) < quarter_sq &&
+                distance_sq(here, at(i+2)) < quarter_sq) {
+                return reverse ? last - i : i;
+            }
+        }
+        return boundary;
+    };
+    const auto first = arc_start(joins.start, false), end = arc_start(joins.end, true);
+    if (first + 3 > end) { return {}; }
+    // A knot inside the transition edge already resolves the shoulder,
+    // including the pairs bracketing a large spacing change.
+    const bool missing_start = first > 0 && std::none_of(mixed.begin(), mixed.end(), [&](double t) {
+        return u[first-1] < t && t <= u[first];
+    });
+    const bool missing_end = end < last && std::none_of(mixed.begin(), mixed.end(), [&](double t) {
+        return u[end] <= t && t < u[end+1];
+    });
+    if (!missing_start && !missing_end) { return {}; }
+
+    // Resolve the changing curvature of each blend with two edges per
+    // interval. Keep the usual three on the arc and respect the fit budget.
+    const auto budget = limit - 3;
+    const auto stride = std::max<std::size_t>(2, (last + budget - 1) / budget);
+    std::vector<double> knots(4, 0.);
+    if (first > 0) {
+        append_interior_knots(knots, 0., u[first], first / stride);
+        knots.push_back(u[first]);
     }
-    knots.insert(knots.end(), 3, 1.0);
-    return knots;
+    append_interior_knots(knots, u[first], u[end], (end - first) / std::max<std::size_t>(3, stride));
+    if (end < last) {
+        knots.push_back(u[end]);
+        append_interior_knots(knots, u[end], 1., (last - end) / stride);
+    }
+    return finish_grid(std::move(knots), limit);
 }
 
 std::size_t edge_at(const std::vector<double>& u, double t) {
@@ -367,7 +437,10 @@ void add_third_derivative_penalty(std::vector<std::vector<double>>& normal,
         const double relative_width = width * (normal.size() - 3);
         const bool shared = penalty.reference_span > 0.0 && width * max_span_ratio >= penalty.reference_span;
         const double local_scale = periodic && relative_width > 1.0 ? 1.0 / relative_width : 1.0;
-        const double scale = shared ? penalty.reference_span / width : local_scale;
+        // On open blends the reference is a floor. A broader arc keeps
+        // its full local smoothing distance across the transition.
+        double scale = shared ? penalty.reference_span / width : local_scale;
+        if (!periodic) { scale = std::max(1.0, scale); }
         const double cube = scale * scale * scale;
         const double local_strength = !shared && periodic && relative_width < .5
             ? std::min(penalty.strength, 1.0 / 64) : penalty.strength;
@@ -916,8 +989,13 @@ std::optional<SpanResult> try_smooth_span(
     CornerIndices sparse_edges;
     auto mixed = mixed_spacing_knots(u, limit, sparse_edges, periodic, joins.beside_line);
     if (mixed.size() < min_controls + 4) { mixed.clear(); }
+    std::vector<double> blend;
+    if (joins.beside_line && !long_span) {
+        blend = blend_arc_knots(local, u, joins, mixed, control_limit);
+        if (blend.size() < min_controls + 4) { blend.clear(); }
+    }
     // Compare every candidate for this span with the same measure.
-    const auto metric = !mixed.empty() ? FitMetric::total_variation :
+    const auto metric = (!mixed.empty() || !blend.empty()) ? FitMetric::total_variation :
                         periodic ? FitMetric::curvature_energy : FitMetric::jerk;
     struct FittedSpan { Spline spline; double score; };
     auto candidate = [&](std::vector<double> knots, double guide_allowance,
@@ -1085,6 +1163,18 @@ std::optional<SpanResult> try_smooth_span(
         // pulling the control polygon toward each turn of the outline.
         for (double strength : {1.0, 1.0 / 64.0}) {
             auto trial = candidate(mixed, 0.0, nullptr, {strength}, sparse_edges);
+            if (trial && (!fit || trial->score < fit->score)) { fit = std::move(trial); }
+        }
+    }
+    if (!blend.empty()) {
+        // Keep at least half the mean three-edge interval as the reference
+        // length when the denser blend grid would weaken the penalty.
+        const double reference = 0.5 / (supported - 3);
+        // A spacing change already has its own locally smoothed trials.
+        // Only relax this penalty when there is no such grid.
+        const double minimum = mixed.empty() ? 1.0 / 64.0 : 1.0;
+        for (double strength = 1.0; strength >= minimum; strength /= 8.0) {
+            auto trial = candidate(blend, 0.0, nullptr, {strength, reference});
             if (trial && (!fit || trial->score < fit->score)) { fit = std::move(trial); }
         }
     }
@@ -1336,9 +1426,8 @@ bool continues_bend(const Points& points, std::size_t start, std::size_t end, bo
         // arc. Compare the oriented inverse radii of consecutive triples.
         const Point outer = neighbor(2);
         if (dot(adjacent, outer) <= 0.) { continue; }
-        const Point unit = adjacent / step;
-        const Point here = cross(move / length, unit) * (2. / norm(move + adjacent));
-        const Point next = cross(unit, outer / norm(outer)) * (2. / norm(adjacent + outer));
+        const Point here = oriented_curvature(move, adjacent);
+        const Point next = oriented_curvature(adjacent, outer);
         if (distance_sq(here, next) <= .25 * std::max(norm_sq(here), norm_sq(next))) { return true; }
     }
     return false;
